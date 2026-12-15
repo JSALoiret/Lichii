@@ -581,7 +581,12 @@ void ToggleSlowMode() {
 }
 
 CpuClock GuestCpuClock() {
-    return Common::Nextendo::GameOnlineSupported() ? CpuClock::Normal : values.cpu_clock.GetValue();
+    // Switch 2 titles turn counter ticks into time with a fixed frequency, so a scaled counter
+    // runs their game time fast (Ocarina of Time: Link moves about 1.7x fast on Boost, #317).
+    if (Common::Nextendo::GameOnlineSupported() || CurrentProgramIsSwitch2()) {
+        return CpuClock::Normal;
+    }
+    return values.cpu_clock.GetValue();
 }
 
 bool SyncCoreSpeedEnabled() {
