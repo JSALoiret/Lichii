@@ -463,6 +463,8 @@ public:
     /// The software matrix functions round to fp16 with a native conversion, which needs the
     /// entry point's fp16 round-to-nearest-even and denorm preserve modes.
     bool native_half_rounding{};
+    /// The 8x8x16 cooperative tiles convert to fp16 natively and need fp16 denorm preserve.
+    bool tile_fp16_denorm_preserve{};
     std::vector<Id> interfaces;
     std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
 
