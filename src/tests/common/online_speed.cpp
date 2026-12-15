@@ -157,3 +157,21 @@ TEST_CASE("Unsupported games do not engage Nextendo speed or 60 FPS lock", "[com
     CHECK(Settings::SpeedLimit() == 175);
     CHECK(Settings::HostFramePacingMode() == Settings::FramePacingMode::Target_120);
 }
+
+TEST_CASE("CPU Clocks only scale the guest counter for Switch 1 games", "[common]") {
+    auto& config = Settings::values;
+    const auto old_clock = config.cpu_clock.GetValue();
+    const bool old_switch2 = Settings::CurrentProgramIsSwitch2();
+    SCOPE_EXIT {
+        config.cpu_clock.SetValue(old_clock);
+        Settings::SetCurrentProgramIsSwitch2(old_switch2);
+    };
+
+    for (const auto clock : {Settings::CpuClock::Boost, Settings::CpuClock::Overclock}) {
+        config.cpu_clock.SetValue(clock);
+        Settings::SetCurrentProgramIsSwitch2(false);
+        CHECK(Settings::GuestCpuClock() == clock);
+        Settings::SetCurrentProgramIsSwitch2(true);
+        CHECK(Settings::GuestCpuClock() == Settings::CpuClock::Normal);
+    }
+}

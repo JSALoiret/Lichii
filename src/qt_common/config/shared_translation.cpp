@@ -99,7 +99,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
 
     INSERT(Settings, cpu_clock, tr("CPU Clocks"),
            tr("Raises the clock the emulated CPU reports, which removes some FPS limiters.\n"
-              "Weaker CPUs may see reduced performance, and certain games may behave improperly."));
+              "Weaker CPUs may see reduced performance, and certain games may behave improperly.\n"
+              "Switch 1 games only: Switch 2 games keep the normal clock."));
 
     INSERT(Settings, use_custom_cpu_ticks, QString(), QString());
     INSERT(Settings, cpu_ticks, tr("Custom CPU Ticks"),
