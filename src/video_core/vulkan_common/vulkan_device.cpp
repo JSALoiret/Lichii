@@ -2386,8 +2386,27 @@ void Device::RemoveUnsuitableExtensions() {
         // Intel Xe2 only has 8x16x16: each HMMA is one transposed product.
         cooperative_hmma_8x16x16 =
             usable && has_shape(8, 16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+        // Intel Arc A (Xe-HPG) has no fp16 accumulator: its fp16 shape is 8x8x16 accumulating in
+        // fp32. HMMA then runs on 8x8 tiles through shared memory, rounding to fp16 as Ampere
+        // does.
+        cooperative_hmma_8x8x16 =
+            usable && !cooperative_hmma_8x16x16 && !cooperative_hmma_16x16x16 &&
+            properties.properties.vendorID == 0x8086 &&
+            std::ranges::any_of(shapes,
+                                [](const VkCooperativeMatrixPropertiesKHR& shape) {
+                                    return shape.MSize == 8 && shape.NSize == 8 &&
+                                           shape.KSize == 16 &&
+                                           shape.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                           shape.BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                           shape.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                           shape.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                                           shape.saturatingAccumulation == VK_FALSE &&
+                                           shape.scope == VK_SCOPE_SUBGROUP_KHR;
+                                }) &&
+            IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
         extensions.cooperative_matrix = cooperative_hmma_16x8x16 || cooperative_hmma_16x16x16 ||
-                                        cooperative_hmma_8x8x8 || cooperative_hmma_8x16x16;
+                                        cooperative_hmma_8x8x8 || cooperative_hmma_8x16x16 ||
+                                        cooperative_hmma_8x8x16;
         features.cooperative_matrix.cooperativeMatrixRobustBufferAccess = VK_FALSE;
         RemoveExtensionFeatureIfUnsuitable(extensions.cooperative_matrix,
                                            features.cooperative_matrix,
