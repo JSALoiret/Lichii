@@ -476,7 +476,8 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
         } else {
             // Same as fp32, no need to warn as most drivers will flush by default
         }
-    } else if (info.uses_fp16_denorms_preserve) {
+    } else if (info.uses_fp16_denorms_preserve || ctx.tile_fp16_denorm_preserve) {
+        // The 8x8x16 cooperative tiles round to fp16 natively (emit_spirv_tensor.cpp).
         if (profile.support_fp16_denorm_preserve) {
             ctx.AddCapability(spv::Capability::DenormPreserve);
             ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormPreserve, 16U);

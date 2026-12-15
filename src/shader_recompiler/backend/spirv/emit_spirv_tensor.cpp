@@ -709,9 +709,13 @@ std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Pro
     if (!has_hmma || (tiles && !HasUniformMatrixCalls(program))) {
         return std::nullopt;
     }
-    // The 8x8x16 tiles round through native fp16 conversions, which FTZ 16 would flush: keep the
-    // software helper, whose rounding keeps fp16 subnormals.
-    if (k16_tiles && program.info.uses_fp16_denorms_flush) {
+    // The 8x8x16 tiles round through native fp16 conversions, which keep fp16 subnormals only
+    // under DenormPreserve 16 (SetupDenormControl). Under FTZ 16, or where the entry point
+    // cannot request it on its own, keep the software helper, whose rounding keeps them.
+    if (k16_tiles &&
+        (program.info.uses_fp16_denorms_flush || !profile.support_float_controls ||
+         !profile.support_separate_denorm_behavior || profile.has_broken_fp16_float_controls ||
+         !profile.support_fp16_denorm_preserve)) {
         return std::nullopt;
     }
     const u32 invocations = program.workgroup_size[0] * program.workgroup_size[1] *
@@ -1175,6 +1179,7 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
                 : DefineCooperativeHmmaTypes(
                       ctx, ctx.U32[1], ctx.profile.support_cooperative_hmma_16x16x16 ? 16 : 8, 16,
                       ctx.profile.supported_spirv);
+        ctx.tile_fp16_denorm_preserve = ctx.profile.support_cooperative_hmma_8x8x16;
         ctx.tensor_scratch_warps = program.workgroup_size[0] * program.workgroup_size[1] *
                                    program.workgroup_size[2] / GUEST_WARP_LANES;
         ctx.AddCapability(spv::Capability::GroupNonUniform);
