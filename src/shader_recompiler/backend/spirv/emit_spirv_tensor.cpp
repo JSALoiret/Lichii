@@ -433,9 +433,10 @@ Id EmitCooperativeTensorMulAdd(EmitContext& ctx, const CooperativeHmmaTypes& typ
 }
 
 constexpr u32 TileScratchWords = 256;
-// 8x8x16 tiles: A (128 words), B with its upper K half zeroed (64), B with its lower K half
-// zeroed (64) and the fp32 accumulator, 16x8 (128).
-constexpr u32 TileK16ScratchWords = 384;
+// 8x8x16 tiles: A and B once per K half with the other half zeroed in both (A 128 words each, B
+// 64 each), so no product pairs an infinite element with padding, and the fp32 accumulator, 16x8
+// (128).
+constexpr u32 TileK16ScratchWords = 512;
 
 constexpr u32 TileScratchWordsOf(bool k16) {
     return k16 ? TileK16ScratchWords : TileScratchWords;
@@ -478,10 +479,11 @@ Id EmitCooperativeTileK16MulAdd(Sirit::Module& module, const CooperativeHmmaType
                                  spv::MemorySemanticsMask::MakeAvailable |
                                  spv::MemorySemanticsMask::MakeVisible)));
     };
-    const Id tile_a = scratch.base;
-    const Id tile_b_low = add(scratch.base, imm(128));
-    const Id tile_b_high = add(scratch.base, imm(192));
-    const Id tile_c = add(scratch.base, imm(256));
+    const Id tile_a_low = scratch.base;
+    const Id tile_a_high = add(scratch.base, imm(128));
+    const Id tile_b_low = add(scratch.base, imm(256));
+    const Id tile_b_high = add(scratch.base, imm(320));
+    const Id tile_c = add(scratch.base, imm(384));
     const Id g = module.OpShiftRightLogical(u32ty, scratch.lane, imm(2));
     const Id t = module.OpBitwiseAnd(u32ty, scratch.lane, imm(3));
     // Row g, words t and t+4 of rows of 8 words (A, and B's columns); fp32 C row g, columns 2t
@@ -519,10 +521,14 @@ Id EmitCooperativeTileK16MulAdd(Sirit::Module& module, const CooperativeHmmaType
         return module.OpBitcast(u32ty, halves);
     };
     const Id zero = imm(0);
-    store(tile_a, row, word(a, 0));
-    store(tile_a, add(row, imm(64)), word(a, 1));
-    store(tile_a, add(row, imm(4)), word(a, 2));
-    store(tile_a, add(row, imm(68)), word(a, 3));
+    store(tile_a_low, row, word(a, 0));
+    store(tile_a_low, add(row, imm(64)), word(a, 1));
+    store(tile_a_low, add(row, imm(4)), zero);
+    store(tile_a_low, add(row, imm(68)), zero);
+    store(tile_a_high, row, zero);
+    store(tile_a_high, add(row, imm(64)), zero);
+    store(tile_a_high, add(row, imm(4)), word(a, 2));
+    store(tile_a_high, add(row, imm(68)), word(a, 3));
     store(tile_b_low, row, word(b, 0));
     store(tile_b_low, add(row, imm(4)), zero);
     store(tile_b_high, row, zero);
@@ -539,11 +545,12 @@ Id EmitCooperativeTileK16MulAdd(Sirit::Module& module, const CooperativeHmmaType
         return module.OpLoad(type, scratch.word_pointer(add(tile, imm(offset))),
                              std::span<const Sirit::MemoryAccessLiteral>(operands));
     };
+    const std::array<Id, 2> a_tiles{tile_a_low, tile_a_high};
     const std::array<Id, 2> b_tiles{tile_b_low, tile_b_high};
     for (u32 group = 0; group < 2; ++group) {
         const Id matrix_b = load(types.matrix_b, b_tiles[group], 0, LayoutColumnMajor, 8);
         for (u32 half = 0; half < 2; ++half) {
-            const Id a_tile = load(types.matrix_a, tile_a, half * 64, LayoutRowMajor, 8);
+            const Id a_tile = load(types.matrix_a, a_tiles[group], half * 64, LayoutRowMajor, 8);
             const Id accumulator = load(types.matrix_f32, tile_c, half * 64, LayoutRowMajor, 8);
             // OpCooperativeMatrixMulAddKHR after PatchCooperativeHmma.
             const Id product = module.OpSelect(types.product, a_tile, matrix_b, accumulator);
@@ -700,6 +707,11 @@ std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Pro
     // Metal's simdgroup matrices need the whole SIMD-group in uniform control flow: keep HMMAs
     // inside an If or after a loop on the emulation, as the staged software helper does.
     if (!has_hmma || (tiles && !HasUniformMatrixCalls(program))) {
+        return std::nullopt;
+    }
+    // The 8x8x16 tiles round through native fp16 conversions, which FTZ 16 would flush: keep the
+    // software helper, whose rounding keeps fp16 subnormals.
+    if (k16_tiles && program.info.uses_fp16_denorms_flush) {
         return std::nullopt;
     }
     const u32 invocations = program.workgroup_size[0] * program.workgroup_size[1] *
