@@ -83,12 +83,28 @@ CooperativeHmmaTypes DefineCooperativeHmmaTypes(Sirit::Module& module, Id u32_ty
 // 8x8 tiles for hosts whose only shape is 8x8x8 (Apple GPUs' simdgroup matrices through
 // MoltenVK): fp16 A, B and C/D tiles, and an fp32 accumulator for the multiply-add.
 CooperativeHmmaTypes DefineCooperativeHmmaTileTypes(Sirit::Module& module, Id u32_type,
-                                                    u32 spirv_version) {
+                                                    u32 spirv_version, bool k16 = false) {
     DeclareCooperativeMatrices(module, spirv_version);
     const Id float16{module.TypeFloat(16)};
     const Id float32{module.TypeFloat(32)};
     const Id matrix_f32{DefineMatrixType(module, u32_type, float32, 8, 8,
                                          spv::CooperativeMatrixUse::MatrixAccumulatorKHR)};
+    if (k16) {
+        // Intel Arc A (Xe-HPG) offers 8x8x16 with fp16 inputs and an fp32 accumulator only: no
+        // fp16 accumulator matrix exists there, so C and D cross shared memory as fp32.
+        return CooperativeHmmaTypes{
+            .float16 = float16,
+            .float16x2 = module.TypeVector(float16, 2),
+            .matrix_a = DefineMatrixType(module, u32_type, float16, 8, 16,
+                                         spv::CooperativeMatrixUse::MatrixAKHR),
+            .matrix_b = DefineMatrixType(module, u32_type, float16, 16, 8,
+                                         spv::CooperativeMatrixUse::MatrixBKHR),
+            .matrix_c = matrix_f32,
+            .matrix_f32 = matrix_f32,
+            .product = matrix_f32,
+            .tile_k16 = true,
+        };
+    }
     return CooperativeHmmaTypes{
         .float16 = float16,
         .float16x2 = module.TypeVector(float16, 2),
@@ -417,6 +433,13 @@ Id EmitCooperativeTensorMulAdd(EmitContext& ctx, const CooperativeHmmaTypes& typ
 }
 
 constexpr u32 TileScratchWords = 256;
+// 8x8x16 tiles: A (128 words), B with its upper K half zeroed (64), B with its lower K half
+// zeroed (64) and the fp32 accumulator, 16x8 (128).
+constexpr u32 TileK16ScratchWords = 384;
+
+constexpr u32 TileScratchWordsOf(bool k16) {
+    return k16 ? TileK16ScratchWords : TileScratchWords;
+}
 
 // The warp's scratch for the 8x8 tile lowering, which always runs under the Vulkan memory model.
 struct TileScratch {
@@ -427,6 +450,122 @@ struct TileScratch {
     std::function<Id(Id)> word_pointer;
 };
 
+// One HMMA.16816.F16 (or .1688 with zero upper halves) of a 32-lane warp on 8x8x16 matrices with
+// an fp32 accumulator (Intel Arc A). The guest rounds D to fp16 after each K=8 group, so each
+// 8-row half of D is two products of 8x16 A by a 16x8 B whose other K half is zero, with the
+// accumulator rounded to fp16 in shared memory between them. Scratch words: A row-major 16x16 at
+// 0, B column-major 16x8 at 128 (k 8-15 zero) and 192 (k 0-7 zero), C/D fp32 row-major 16x8 at 256.
+Id EmitCooperativeTileK16MulAdd(Sirit::Module& module, const CooperativeHmmaTypes& types,
+                                const TileScratch& scratch, Id a, Id b, Id c) {
+    const Id u32ty = scratch.u32_type;
+    const Id u32x2 = scratch.u32x2_type;
+    const Id f32x2 = module.TypeVector(module.TypeFloat(32), 2);
+    const auto imm = [&](u32 value) { return module.Constant(u32ty, value); };
+    const auto add = [&](Id lhs, Id rhs) { return module.OpIAdd(u32ty, lhs, rhs); };
+    const Id workgroup = imm(static_cast<u32>(spv::Scope::Workgroup));
+    const Id subgroup = imm(static_cast<u32>(spv::Scope::Subgroup));
+    const auto access = [&](spv::MemoryAccessMask availability) {
+        return std::array<Sirit::MemoryAccessLiteral, 2>{
+            availability | spv::MemoryAccessMask::NonPrivatePointer, workgroup.value};
+    };
+    const auto visible = access(spv::MemoryAccessMask::MakePointerVisible);
+    const auto available = access(spv::MemoryAccessMask::MakePointerAvailable);
+    const auto barrier = [&] {
+        module.OpControlBarrier(
+            subgroup, subgroup,
+            imm(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
+                                 spv::MemorySemanticsMask::WorkgroupMemory |
+                                 spv::MemorySemanticsMask::MakeAvailable |
+                                 spv::MemorySemanticsMask::MakeVisible)));
+    };
+    const Id tile_a = scratch.base;
+    const Id tile_b_low = add(scratch.base, imm(128));
+    const Id tile_b_high = add(scratch.base, imm(192));
+    const Id tile_c = add(scratch.base, imm(256));
+    const Id g = module.OpShiftRightLogical(u32ty, scratch.lane, imm(2));
+    const Id t = module.OpBitwiseAnd(u32ty, scratch.lane, imm(3));
+    // Row g, words t and t+4 of rows of 8 words (A, and B's columns); fp32 C row g, columns 2t
+    // and 2t+1.
+    const Id row = add(module.OpShiftLeftLogical(u32ty, g, imm(3)), t);
+    const Id row_c = add(module.OpShiftLeftLogical(u32ty, g, imm(3)),
+                         module.OpShiftLeftLogical(u32ty, t, imm(1)));
+    const auto pointer = [&](Id tile, Id word) { return scratch.word_pointer(add(tile, word)); };
+    const auto store = [&](Id tile, Id word, Id value) {
+        module.OpStore(pointer(tile, word), value,
+                       std::span<const Sirit::MemoryAccessLiteral>(available));
+    };
+    const auto read = [&](Id tile, Id word) {
+        return module.OpLoad(u32ty, pointer(tile, word),
+                             std::span<const Sirit::MemoryAccessLiteral>(visible));
+    };
+    const auto word = [&](Id vector, u32 index) {
+        return module.OpCompositeExtract(u32ty, vector, index);
+    };
+    // Two fp32 words of C/D, read from or written to columns 2t and 2t+1 of a row.
+    const auto store_pair = [&](Id word_index, Id pair) {
+        store(tile_c, word_index, module.OpCompositeExtract(u32ty, pair, 0U));
+        store(tile_c, add(word_index, imm(1)), module.OpCompositeExtract(u32ty, pair, 1U));
+    };
+    const auto read_pair = [&](Id word_index) {
+        return module.OpCompositeConstruct(u32x2, read(tile_c, word_index),
+                                           read(tile_c, add(word_index, imm(1))));
+    };
+    const auto half_to_float = [&](Id packed) {
+        const Id halves = module.OpBitcast(types.float16x2, packed);
+        return module.OpBitcast(u32x2, module.OpFConvert(f32x2, halves));
+    };
+    const auto float_to_half = [&](Id pair) {
+        const Id halves = module.OpFConvert(types.float16x2, module.OpBitcast(f32x2, pair));
+        return module.OpBitcast(u32ty, halves);
+    };
+    const Id zero = imm(0);
+    store(tile_a, row, word(a, 0));
+    store(tile_a, add(row, imm(64)), word(a, 1));
+    store(tile_a, add(row, imm(4)), word(a, 2));
+    store(tile_a, add(row, imm(68)), word(a, 3));
+    store(tile_b_low, row, word(b, 0));
+    store(tile_b_low, add(row, imm(4)), zero);
+    store(tile_b_high, row, zero);
+    store(tile_b_high, add(row, imm(4)), word(b, 1));
+    store_pair(row_c, half_to_float(word(c, 0)));
+    store_pair(add(row_c, imm(64)), half_to_float(word(c, 1)));
+    barrier();
+    // OpCooperativeMatrixLoadKHR %type %pointer %layout %stride %memory_operands and
+    // OpCooperativeMatrixStoreKHR %pointer %object %layout %stride %memory_operands after
+    // PatchCooperativeHmma. Strides count words.
+    const auto load = [&](Id type, Id tile, u32 offset, u32 layout, u32 stride) {
+        const std::array<Sirit::MemoryAccessLiteral, 4> operands{
+            imm(layout).value, imm(stride).value, visible[0], visible[1]};
+        return module.OpLoad(type, scratch.word_pointer(add(tile, imm(offset))),
+                             std::span<const Sirit::MemoryAccessLiteral>(operands));
+    };
+    const std::array<Id, 2> b_tiles{tile_b_low, tile_b_high};
+    for (u32 group = 0; group < 2; ++group) {
+        const Id matrix_b = load(types.matrix_b, b_tiles[group], 0, LayoutColumnMajor, 8);
+        for (u32 half = 0; half < 2; ++half) {
+            const Id a_tile = load(types.matrix_a, tile_a, half * 64, LayoutRowMajor, 8);
+            const Id accumulator = load(types.matrix_f32, tile_c, half * 64, LayoutRowMajor, 8);
+            // OpCooperativeMatrixMulAddKHR after PatchCooperativeHmma.
+            const Id product = module.OpSelect(types.product, a_tile, matrix_b, accumulator);
+            const std::array<Sirit::MemoryAccessLiteral, 4> operands{
+                imm(LayoutRowMajor).value, imm(8).value, available[0], available[1]};
+            module.OpStore(scratch.word_pointer(add(tile_c, imm(half * 64))), product,
+                           std::span<const Sirit::MemoryAccessLiteral>(operands));
+        }
+        barrier();
+        if (group == 0) {
+            // HMMA.F16 rounds the sum of the first K=8 group to fp16.
+            for (u32 half = 0; half < 2; ++half) {
+                const Id index = add(row_c, imm(half * 64));
+                store_pair(index, half_to_float(float_to_half(read_pair(index))));
+            }
+            barrier();
+        }
+    }
+    return module.OpCompositeConstruct(u32x2, float_to_half(read_pair(row_c)),
+                                       float_to_half(read_pair(add(row_c, imm(64)))));
+}
+
 // One HMMA.16816.F16 (or .1688 with zero upper halves) of a 32-lane warp on 8x8x8 matrices. The
 // fragments go to shared memory as for 16x16x16 (A row-major 16x16 at word 0, B column-major 16x8
 // at 128, C row-major 16x8 at 192), and each 8-row half of D is two multiply-adds of 8x8 tiles.
@@ -435,6 +574,9 @@ struct TileScratch {
 // group accumulates in fp32, rounded to fp16 between the two.
 Id EmitCooperativeTileMulAdd(Sirit::Module& module, const CooperativeHmmaTypes& types,
                              const TileScratch& scratch, Id a, Id b, Id c) {
+    if (types.tile_k16) {
+        return EmitCooperativeTileK16MulAdd(module, types, scratch, a, b, c);
+    }
     const Id u32ty = scratch.u32_type;
     const auto imm = [&](u32 value) { return module.Constant(u32ty, value); };
     const auto add = [&](Id lhs, Id rhs) { return module.OpIAdd(u32ty, lhs, rhs); };
@@ -542,7 +684,8 @@ bool HasUniformMatrixCalls(const IR::Program& program);
 } // Anonymous namespace
 
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program) {
-    const bool tiles = profile.support_cooperative_hmma_8x8x8;
+    const bool k16_tiles = profile.support_cooperative_hmma_8x8x16;
+    const bool tiles = profile.support_cooperative_hmma_8x8x8 || k16_tiles;
     if ((!profile.support_cooperative_hmma_16x16x16 && !profile.support_cooperative_hmma_8x16x16 &&
          !tiles) ||
         !SupportsCooperativeHmma(program)) {
@@ -563,7 +706,7 @@ std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Pro
                             program.workgroup_size[2];
     const u32 subgroups = invocations / GUEST_WARP_LANES;
     const u32 scratch_offset = (program.shared_memory_size + 15U) & ~15U;
-    const u32 total = scratch_offset + subgroups * (tiles ? TileScratchWords : 48U * HmmaTileStride) * 4U;
+    const u32 total = scratch_offset + subgroups * (tiles ? TileScratchWordsOf(k16_tiles) : 48U * HmmaTileStride) * 4U;
     // Past the device limit the pipeline would fail to build: keep the emulation.
     if (profile.max_compute_shared_memory_size != 0 &&
         total > profile.max_compute_shared_memory_size) {
@@ -1014,8 +1157,9 @@ void DefineSoftwareHmmaStage(EmitContext& ctx, const IR::Program& program) {
 void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program) {
     if (ctx.tensor_scratch_word) {
         ctx.cooperative_hmma =
-            ctx.profile.support_cooperative_hmma_8x8x8
-                ? DefineCooperativeHmmaTileTypes(ctx, ctx.U32[1], ctx.profile.supported_spirv)
+            ctx.profile.support_cooperative_hmma_8x8x8 || ctx.profile.support_cooperative_hmma_8x8x16
+                ? DefineCooperativeHmmaTileTypes(ctx, ctx.U32[1], ctx.profile.supported_spirv,
+                                                 ctx.profile.support_cooperative_hmma_8x8x16)
                 : DefineCooperativeHmmaTypes(
                       ctx, ctx.U32[1], ctx.profile.support_cooperative_hmma_16x16x16 ? 16 : 8, 16,
                       ctx.profile.supported_spirv);
@@ -1260,7 +1404,9 @@ Id EmitTensorMulAdd(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
         const Id warp = ctx.OpUMin(u32ty, ctx.OpLoad(u32ty, ctx.tensor_subgroup_id),
                                    ctx.Const(ctx.tensor_scratch_warps - 1));
         const Id base = ctx.OpIAdd(u32ty, ctx.Const(*ctx.tensor_scratch_word),
-                                   ctx.OpIMul(u32ty, warp, ctx.Const(TileScratchWords)));
+                                   ctx.OpIMul(u32ty, warp,
+                                              ctx.Const(TileScratchWordsOf(
+                                                  ctx.cooperative_hmma->tile_k16))));
         const TileScratch scratch{
             .u32_type = u32ty,
             .u32x2_type = ctx.U32[2],
@@ -1383,7 +1529,7 @@ std::vector<u32> EmitCooperativeHmmaTest(u32 spirv_version) {
     return code;
 }
 
-std::vector<u32> EmitCooperativeHmmaTileTest(u32 spirv_version) {
+std::vector<u32> EmitCooperativeHmmaTileTest(u32 spirv_version, bool k16) {
     Sirit::Module module{spirv_version};
     module.AddCapability(spv::Capability::Shader);
     module.AddCapability(spv::Capability::GroupNonUniform);
@@ -1394,7 +1540,7 @@ std::vector<u32> EmitCooperativeHmmaTileTest(u32 spirv_version) {
     const Id u32x3_type{module.TypeVector(u32_type, 3)};
     const Id u32x4_type{module.TypeVector(u32_type, 4)};
     const CooperativeHmmaTypes types{DefineCooperativeHmmaTileTypes(module, u32_type,
-                                                                    spirv_version)};
+                                                                    spirv_version, k16)};
 
     const Id words_type{module.TypeRuntimeArray(u32_type)};
     module.Decorate(words_type, spv::Decoration::ArrayStride, 4U);
@@ -1407,7 +1553,7 @@ std::vector<u32> EmitCooperativeHmmaTileTest(u32 spirv_version) {
     module.Decorate(buffer, spv::Decoration::DescriptorSet, 0U);
     module.Decorate(buffer, spv::Decoration::Binding, 0U);
     const Id scratch_type{
-        module.TypeArray(u32_type, module.Constant(u32_type, TileScratchWords))};
+        module.TypeArray(u32_type, module.Constant(u32_type, TileScratchWordsOf(k16)))};
     const Id scratch_variable{module.AddGlobalVariable(
         module.TypePointer(spv::StorageClass::Workgroup, scratch_type),
         spv::StorageClass::Workgroup)};

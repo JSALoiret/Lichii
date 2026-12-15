@@ -903,13 +903,32 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         !profile.support_cooperative_hmma && !profile.support_cooperative_hmma_16x16x16 &&
         device.GetVendorID() == APPLE_VENDOR_ID && device.IsCooperativeHmma8x8x8Supported() &&
         TestCooperativeHmmaTiles(device);
+    // Intel Arc A: 8x8x16 tiles with an fp32 accumulator. LICHII_INTEL_HMMA picks the path for
+    // comparisons: "tiles" (default), "staged" (software helper reading shared memory) or
+    // "software" (the plain software helper).
+    constexpr u32 INTEL_VENDOR_ID = 0x8086;
+    const std::string_view intel_hmma = [] {
+        const char* const env = std::getenv("LICHII_INTEL_HMMA");
+        return std::string_view{env ? env : "tiles"};
+    }();
+    profile.support_cooperative_hmma_8x8x16 =
+        !profile.support_cooperative_hmma && !profile.support_cooperative_hmma_16x16x16 &&
+        !profile.support_cooperative_hmma_8x16x16 && !profile.support_cooperative_hmma_8x8x8 &&
+        intel_hmma == "tiles" && device.IsCooperativeHmma8x8x16Supported() &&
+        TestCooperativeHmmaTiles(device, true);
     // Ocarina's output network (145 HMMAs a thread): 47 ms a dispatch on an M4 Pro through
     // shuffles, 8 ms through shared memory.
-    profile.software_hmma_through_shared_memory = device.IsMoltenVK() &&
-                                                  device.GetVendorID() == APPLE_VENDOR_ID &&
-                                                  !profile.support_cooperative_hmma &&
-                                                  !profile.support_cooperative_hmma_16x16x16 &&
-                                                  !profile.support_cooperative_hmma_8x8x8;
+    const bool intel_staged = device.GetVendorID() == INTEL_VENDOR_ID && intel_hmma == "staged" &&
+                              device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+    profile.software_hmma_through_shared_memory =
+        ((device.IsMoltenVK() && device.GetVendorID() == APPLE_VENDOR_ID) || intel_staged) &&
+        !profile.support_cooperative_hmma && !profile.support_cooperative_hmma_16x16x16 &&
+        !profile.support_cooperative_hmma_8x8x8 && !profile.support_cooperative_hmma_8x8x16;
+    if (device.GetVendorID() == INTEL_VENDOR_ID) {
+        LOG_INFO(Render_Vulkan, "Intel HMMA path requested: {} (8x8x16 tiles {}, available {})",
+                 intel_hmma, profile.support_cooperative_hmma_8x8x16 ? "on" : "off",
+                 device.IsCooperativeHmma8x8x16Supported() ? "yes" : "no");
+    }
     if (profile.software_hmma_through_shared_memory) {
         LOG_INFO(Render_Vulkan, "Software guest tensor operations read shared memory");
     }

@@ -118,6 +118,9 @@ struct Profile {
     /// Without 16x16x16, HMMA runs through shared memory as one transposed 8x16x16 cooperative
     /// matrix product (Intel Xe2)
     bool support_cooperative_hmma_8x16x16{};
+    /// Without the shapes above, HMMA runs through shared memory on 8x8x16 cooperative matrices
+    /// with an fp32 accumulator (Intel Arc A / Xe-HPG, whose fp16 shapes all accumulate in fp32)
+    bool support_cooperative_hmma_8x8x16{};
     /// The driver's compiler crashes on some chains of 16x16x16 multiply-adds: those that start
     /// from a matrix built from one scalar, so a zero accumulator is loaded from shared memory
     /// instead, and those that continue a matrix from another block next to one from their own, so

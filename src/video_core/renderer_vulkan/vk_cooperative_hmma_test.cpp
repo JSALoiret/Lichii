@@ -267,13 +267,23 @@ std::vector<u32> RunShader(const Device& device, std::span<const u32> code,
         .pushConstantRangeCount = 0,
         .pPushConstantRanges = nullptr,
     });
+    // The game's pipelines with matrices run 32-lane subgroups where the size is selectable
+    // (Intel): the test must run as they do.
+    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT subgroup_size_ci{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+        .pNext = nullptr,
+        .requiredSubgroupSize = GuestWarpSize,
+    };
+    const bool require_subgroup_size =
+        device.IsExtSubgroupSizeControlSupported() &&
+        device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
     r.pipeline = logical.CreateComputePipeline(VkComputePipelineCreateInfo{
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
         .stage{
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .pNext = nullptr,
+            .pNext = require_subgroup_size ? &subgroup_size_ci : nullptr,
             .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = *r.module,
@@ -426,9 +436,10 @@ bool RunTest(const Device& device) {
 // differently; they are logged.
 constexpr u32 RANDOM_TILE_WARPS = 63;
 
-bool RunTileTest(const Device& device) {
+bool RunTileTest(const Device& device, bool k16) {
+    const char* const shape = k16 ? "8x8x16" : "8x8x8";
     const std::vector<u32> code =
-        Shader::Backend::SPIRV::EmitCooperativeHmmaTileTest(device.SupportedSpirvVersion());
+        Shader::Backend::SPIRV::EmitCooperativeHmmaTileTest(device.SupportedSpirvVersion(), k16);
     std::vector<Matrices> warps{MakeRoundingMatrices(0x9e3779b9)};
     for (u32 warp = 0; warp < RANDOM_TILE_WARPS; ++warp) {
         warps.push_back(MakeRandomMatrices(0x2545f491 + warp * 0x6c8e9cf5));
@@ -442,16 +453,16 @@ bool RunTileTest(const Device& device) {
     const u32 random_results = RANDOM_TILE_WARPS * 16 * 8;
     if (rounding_wrong != 0) {
         LOG_WARNING(Render_Vulkan,
-                    "8x8x8 cooperative matrices give other results than the guest's HMMA ({} of "
+                    "{} cooperative matrices give other results than the guest's HMMA ({} of "
                     "128 results in {} lanes; {} of {} on random halves): guest tensor operations "
                     "stay in shader emulation",
-                    rounding_wrong, rounding_lanes, random_wrong, random_results);
+                    shape, rounding_wrong, rounding_lanes, random_wrong, random_results);
         return false;
     }
     LOG_INFO(Render_Vulkan,
-             "Guest tensor operations run on 8x8x8 cooperative matrices ({} of {} results on "
+             "Guest tensor operations run on {} cooperative matrices ({} of {} results on "
              "random halves differ from the software helper)",
-             random_wrong, random_results);
+             shape, random_wrong, random_results);
     return true;
 }
 
@@ -469,14 +480,14 @@ bool TestCooperativeHmma(const Device& device) {
     }
 }
 
-bool TestCooperativeHmmaTiles(const Device& device) {
+bool TestCooperativeHmmaTiles(const Device& device, bool k16) {
     try {
-        return RunTileTest(device);
+        return RunTileTest(device, k16);
     } catch (const std::exception& exception) {
         LOG_WARNING(Render_Vulkan,
-                    "8x8x8 cooperative matrix self-test failed ({}): guest tensor operations stay "
+                    "{} cooperative matrix self-test failed ({}): guest tensor operations stay "
                     "in shader emulation",
-                    exception.what());
+                    k16 ? "8x8x16" : "8x8x8", exception.what());
         return false;
     }
 }
