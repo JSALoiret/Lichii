@@ -15,6 +15,6 @@ class Device;
 /// Runs the 8x8 tile lowering of HMMA.16816.F16 on matrices whose sums need rounding, and compares
 /// every result with Ampere's: fp32 sums of each 8 products, rounded to fp16 once per 8. Also logs
 /// how many results differ from the software helper's on random halves.
-[[nodiscard]] bool TestCooperativeHmmaTiles(const Device& device);
+[[nodiscard]] bool TestCooperativeHmmaTiles(const Device& device, bool k16 = false);
 
 } // namespace Vulkan
