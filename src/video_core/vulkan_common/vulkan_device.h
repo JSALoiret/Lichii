@@ -912,6 +912,13 @@ FN_MAX_LIMIT_LIST
         return cooperative_hmma_8x16x16;
     }
 
+    /// Returns true if the guest's HMMA can run through shared memory on 8x8x16 cooperative
+    /// matrices with fp16 inputs and an fp32 accumulator (Intel Arc A), with compute subgroups
+    /// forced to the guest's 32 lanes.
+    bool IsCooperativeHmma8x8x16Supported() const {
+        return cooperative_hmma_8x8x16;
+    }
+
     /// Returns true if the device supports VK_KHR_shader_maximal_reconvergence.
     bool IsKhrShaderMaximalReconvergenceSupported() const {
         return extensions.shader_maximal_reconvergence &&
@@ -1690,6 +1697,7 @@ private:
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.
     bool cooperative_hmma_8x8x8{};             ///< HMMA runs on 8x8x8 matrices.
     bool cooperative_hmma_8x16x16{};           ///< HMMA runs on transposed 8x16x16 products.
+    bool cooperative_hmma_8x8x16{};            ///< HMMA runs on 8x8x16 fp32-accumulator tiles.
     bool broken_cooperative_hmma_chains{};       ///< Crashes compiling some chained HMMA.
     bool stale_task_draws{};                     ///< Reused command buffers keep task draws.
     bool fp8_matrix_shapes{}; ///< 16x16x16 FP16 and FP8 matrices with FP32 results (fsr4-vk).

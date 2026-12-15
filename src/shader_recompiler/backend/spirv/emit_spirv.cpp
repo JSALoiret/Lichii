@@ -306,7 +306,9 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         // lane of the warp, and a call may follow a closed If; only maximal reconvergence
         // guarantees the lanes rejoin there.
         const bool tile_hmma =
-            ctx.tensor_scratch_word.has_value() && ctx.profile.support_cooperative_hmma_8x8x8;
+            ctx.tensor_scratch_word.has_value() &&
+            (ctx.profile.support_cooperative_hmma_8x8x8 ||
+             ctx.profile.support_cooperative_hmma_8x8x16);
         if ((Sirit::ValidId(ctx.software_hmma_stage) || tile_hmma) &&
             ctx.profile.support_maximal_reconvergence) {
             ctx.AddExtension("SPV_KHR_maximal_reconvergence");
@@ -711,7 +713,8 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
                                 UsesCooperativeHmma(profile, program)};
     EmitContext ctx{profile, runtime_info, program, bindings, cooperative_hmma};
     ctx.tensor_scratch_word = tensor_scratch_word;
-    if (tensor_scratch_word && !profile.support_cooperative_hmma_8x8x8) {
+    if (tensor_scratch_word && !profile.support_cooperative_hmma_8x8x8 &&
+        !profile.support_cooperative_hmma_8x8x16) {
         ctx.hmma_chained_results =
             FindChainedHmmaResults(program, profile.has_broken_cooperative_hmma_chains);
         if (profile.support_cooperative_hmma_16x16x16) {
