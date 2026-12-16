@@ -144,9 +144,19 @@ private:
             if (ok) {
                 // The operands may have been created after the insertion point computed above,
                 // but they are inserted right after their own sources, which come before x0/x1.
-                const auto it{block->PrependNewInst(*where, *vector_op, {}, x0->Flags<u32>())};
-                for (size_t i = 0; i < num_args; ++i) {
-                    it->SetArg(i, args[i]);
+                const u32 flags{x0->Flags<u32>()};
+                IR::Block::iterator it;
+                switch (num_args) {
+                case 1:
+                    it = block->PrependNewInst(*where, *vector_op, {args[0]}, flags);
+                    break;
+                case 2:
+                    it = block->PrependNewInst(*where, *vector_op, {args[0], args[1]}, flags);
+                    break;
+                default:
+                    it = block->PrependNewInst(*where, *vector_op, {args[0], args[1], args[2]},
+                                               flags);
+                    break;
                 }
                 ++created;
                 return IR::Value{&*it};
