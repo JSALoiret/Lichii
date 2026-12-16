@@ -14,9 +14,13 @@ namespace Shader::Backend::SPIRV {
 namespace {
 Id LoadMeshEmulationBase(EmitContext& ctx) {
     const Id pointer_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
-    return ctx.OpLoad(ctx.U32[1],
-                      ctx.OpAccessChain(pointer_type, ctx.rescaling_push_constants,
-                                        ctx.Const(ctx.mesh_base_member_index)));
+    const Id base{ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(pointer_type, ctx.rescaling_push_constants,
+                                                         ctx.Const(ctx.mesh_base_member_index)))};
+    if (ctx.runtime_info.mesh_base_from_output) {
+        return ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(ctx.mesh_output_u32, ctx.mesh_output_buffer,
+                                                      ctx.u32_zero_value, base));
+    }
+    return base;
 }
 
 Id LoadPrimitiveId(EmitContext& ctx) {

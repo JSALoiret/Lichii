@@ -298,8 +298,42 @@ private:
     spv::ImageOperandsMask mask{};
 };
 
+// A texture read from the pools (TextureDefinition::is_pool) by the handle the shader computed:
+// the image at its texture ID (bits 0-19) and, when sampled, the sampler at its sampler ID
+// (bits 20-31), as the console's bindless texture instructions take them
+Id PoolTexture(EmitContext& ctx, const TextureDefinition& def, const IR::Value& handle,
+               bool sampled) {
+    const Id value{handle.IsImmediate() ? ctx.Const(handle.U32()) : ctx.Def(handle)};
+    const Id texture_id{ctx.OpBitwiseAnd(ctx.U32[1], value, ctx.Const(0xfffffU))};
+    const bool non_uniform{MarkNonUniform(ctx, texture_id, handle, NonUniformKind::SampledImage)};
+    const Id image_pointer{ctx.OpAccessChain(def.pointer_type, def.id, texture_id)};
+    const Id image{ctx.OpLoad(def.image_type, image_pointer)};
+    if (non_uniform) {
+        DecorateNonUniform(ctx, image_pointer);
+        DecorateNonUniform(ctx, image);
+    }
+    if (!sampled) {
+        return image;
+    }
+    const Id sampler_id{ctx.OpShiftRightLogical(ctx.U32[1], value, ctx.Const(20U))};
+    const Id sampler_pointer{
+        ctx.OpAccessChain(ctx.pool_sampler_pointer, ctx.pool_samplers, sampler_id)};
+    const Id sampler{ctx.OpLoad(ctx.TypeSampler(), sampler_pointer)};
+    const Id object{ctx.OpSampledImage(def.sampled_type, image, sampler)};
+    if (non_uniform) {
+        DecorateNonUniform(ctx, sampler_id);
+        DecorateNonUniform(ctx, sampler_pointer);
+        DecorateNonUniform(ctx, sampler);
+        DecorateNonUniform(ctx, object);
+    }
+    return object;
+}
+
 Id Texture(EmitContext& ctx, IR::TextureInstInfo info, [[maybe_unused]] const IR::Value& index) {
     const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+    if (def.is_pool) {
+        return PoolTexture(ctx, def, index, true);
+    }
     if (def.count > 1) {
         auto const idx = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
         const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::SampledImage)};
@@ -333,6 +367,9 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
         return ctx.OpLoad(ctx.image_buffer_type, def.id);
     } else {
         const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+        if (def.is_pool) {
+            return PoolTexture(ctx, def, index, false);
+        }
         if (def.count > 1) {
             auto const idx = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
             const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::SampledImage)};
@@ -376,6 +413,14 @@ StorageImage Image(EmitContext& ctx, const IR::Value& index, IR::TextureInstInfo
         return {ctx.OpLoad(def.image_type, def.id), def.is_integer, def.is_signed};
     } else {
         const ImageDefinition def{ctx.images.at(info.descriptor_index)};
+        if (def.is_pool) {
+            const Id pointer{PoolImagePointer(ctx, info.descriptor_index, index)};
+            const Id image{ctx.OpLoad(def.image_type, pointer)};
+            if (ctx.non_uniform_ids.contains(pointer.value)) {
+                DecorateNonUniform(ctx, image);
+            }
+            return {image, def.is_integer, def.is_signed};
+        }
         if (def.count > 1) {
             const Id idx{index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index)};
             const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::StorageImage)};
@@ -577,6 +622,18 @@ void AddOffsetToCoordinates(EmitContext& ctx, const IR::TextureInstInfo& info, I
     coords = ctx.OpIAdd(result_type, coords, offset);
 }
 } // Anonymous namespace
+
+Id PoolImagePointer(EmitContext& ctx, u32 descriptor_index, const IR::Value& handle) {
+    const ImageDefinition& def{ctx.images.at(descriptor_index)};
+    const Id value{handle.IsImmediate() ? ctx.Const(handle.U32()) : ctx.Def(handle)};
+    const Id texture_id{ctx.OpBitwiseAnd(ctx.U32[1], value, ctx.Const(0xfffffU))};
+    const bool non_uniform{MarkNonUniform(ctx, texture_id, handle, NonUniformKind::StorageImage)};
+    const Id pointer{ctx.OpAccessChain(def.pointer_type, def.id, texture_id)};
+    if (non_uniform) {
+        DecorateNonUniform(ctx, pointer);
+    }
+    return pointer;
+}
 
 Id EmitBindlessImageSampleImplicitLod(EmitContext&) {
     throw LogicError("Unreachable instruction");
@@ -889,6 +946,15 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
         LOG_WARNING(Shader_SPIRV, "Typeless image read not supported by host");
         return ctx.ConstantNull(ctx.U32[4]);
     }
+    if (info.type != TextureType::Buffer) {
+        const Id read{ctx.images.at(info.descriptor_index).pool_read};
+        if (read.value) {
+            if (inst->GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)) {
+                throw NotImplementedException("Sparse formatted image pool read");
+            }
+            return ctx.OpFunctionCall(ctx.U32[4], read, ctx.Def(index), coords);
+        }
+    }
     const auto [image, is_integer, is_signed] = Image(ctx, index, info);
     const Id result_type{is_signed ? ctx.S32[4] : is_integer ? ctx.U32[4] : ctx.F32[4]};
     Id color{Emit(&EmitContext::OpImageSparseRead, &EmitContext::OpImageRead, ctx, inst,
@@ -901,6 +967,13 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    if (info.type != TextureType::Buffer) {
+        const Id write{ctx.images.at(info.descriptor_index).pool_write};
+        if (write.value) {
+            ctx.OpFunctionCall(ctx.void_id, write, ctx.Def(index), coords, color);
+            return;
+        }
+    }
     const auto [image, is_integer, is_signed] = Image(ctx, index, info);
     if (is_signed) {
         color = ctx.OpBitcast(ctx.S32[4], color);

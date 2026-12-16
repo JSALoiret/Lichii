@@ -459,3 +459,17 @@ TEST_CASE("nx2:gpu 216 maps cacheable uncompressed 64 KiB tiles into lazily-back
         CHECK(unmaps[0] == std::pair<u64, u64>{RegionStart + 0x10000, u64{0x10000}});
     }
 }
+
+TEST_CASE("nx2:gsv native image handles name their image's guest range", "[core][nx2]") {
+    Service::Nx2NativeObjects objects;
+    objects.memories[1] = {.size = 0x120000, .address = 0x2200ac1000};
+    objects.memories[2] = {.size = 0x120000};
+    objects.images[1] = {.memory = 1, .size = 0x60000, .count = 3};
+    objects.images[4] = {.memory = 2, .size = 0x60000, .count = 3};
+
+    REQUIRE(objects.ImageRange(1) == std::pair<u64, u64>{0x2200ac1000, 0x60000});
+    REQUIRE(objects.ImageRange(3) == std::pair<u64, u64>{0x2200b81000, 0x60000});
+    REQUIRE_FALSE(objects.ImageRange(0));
+    REQUIRE_FALSE(objects.ImageRange(4));
+    REQUIRE_FALSE(objects.ImageRange(7));
+}

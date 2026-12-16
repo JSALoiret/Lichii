@@ -1,7 +1,9 @@
 #include <stdexcept>
+#include <utility>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/ir_opt/passes.h"
@@ -38,6 +40,60 @@ public:
     }
     void Dump(u64, u64) override {}
 };
+}
+
+TEST_CASE("A pool query without a typed handle use cannot assume 2D", "[shader][pool_query]") {
+    Shader::ObjectPool<IR::Inst> pool{256};
+    IR::Block block{pool};
+    IR::Program program;
+    program.stage = Shader::Stage::Compute;
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    RectEnvironment env;
+    IR::IREmitter ir{block};
+    const auto query = ir.ImageQueryDimension(ir.LocalInvocationIdX(), ir.Imm32(0), ir.Imm1(false));
+    static_cast<void>(ir.CompositeExtract(query, 2));
+    Shader::HostTranslateInfo host;
+    host.support_pool_textures = true;
+    host.ApplyDescriptorLimitPolicy();
+    REQUIRE_THROWS_AS(Shader::Optimization::TexturePass(env, program, host),
+                      Shader::NotImplementedException);
+}
+
+TEST_CASE("A pool query can recompute its typed fetch handle", "[shader][pool_query]") {
+    using enum Shader::TextureType;
+    for (const auto& [type, same] : {std::pair{Color2D, true}, std::pair{ColorArray2D, true},
+                                     std::pair{Color2D, false}}) {
+        CAPTURE(type, same);
+        Shader::ObjectPool<IR::Inst> pool{256};
+        IR::Block block{pool};
+        IR::Program program;
+        program.stage = Shader::Stage::Compute;
+        program.blocks = {&block};
+        program.post_order_blocks = {&block};
+        RectEnvironment env;
+        IR::IREmitter ir{block};
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(type);
+        const auto index = ir.IAdd(ir.LocalInvocationIdX(), ir.Imm32(256));
+        const auto coords = type == Color2D
+                                ? ir.CompositeConstruct(ir.Imm32(1), ir.Imm32(2))
+                                : ir.CompositeConstruct(ir.Imm32(1), ir.Imm32(2), ir.Imm32(3));
+        static_cast<void>(ir.ImageFetch(index, coords, {}, ir.Imm32(0), {}, flags));
+        const auto other = ir.IAdd(ir.LocalInvocationIdX(), ir.Imm32(same ? 256 : 257));
+        const auto query = ir.ImageQueryDimension(other, ir.Imm32(0), ir.Imm1(false));
+        static_cast<void>(ir.CompositeExtract(query, 2));
+        Shader::HostTranslateInfo host;
+        host.support_pool_textures = true;
+        host.ApplyDescriptorLimitPolicy();
+        if (same) {
+            Shader::Optimization::TexturePass(env, program, host);
+            REQUIRE(query.Inst()->Flags<IR::TextureInstInfo>().type == type);
+        } else {
+            REQUIRE_THROWS_AS(Shader::Optimization::TexturePass(env, program, host),
+                              Shader::NotImplementedException);
+        }
+    }
 }
 
 TEST_CASE("Rectangle size queries use the sampled descriptor", "[shader][upstream_rect]") {

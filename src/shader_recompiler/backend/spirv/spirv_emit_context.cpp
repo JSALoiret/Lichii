@@ -16,6 +16,7 @@
 
 #include "common/common_types.h"
 #include "common/div_ceil.h"
+#include "common/settings.h"
 #include "shader_recompiler/backend/nvn_storage_descriptor.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
@@ -675,7 +676,8 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
       requires_coherent_image_memory{program.info.requires_coherent_image_memory},
       vulkan_memory_model{vulkan_memory_model_}, stage{program.stage},
       texture_rescaling_index{bindings.texture_scaling_index},
-      image_rescaling_index{bindings.image_scaling_index} {
+      image_rescaling_index{bindings.image_scaling_index},
+      render_area_offset{bindings.render_area_offset} {
     const bool is_unified{profile.unified_descriptor_binding};
     u32& uniform_binding{is_unified ? bindings.unified : bindings.uniform_buffer};
     u32& storage_binding{is_unified ? bindings.unified : bindings.storage_buffer};
@@ -695,14 +697,14 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineStorageBuffers(program.info, storage_binding);
     DefineTextureBuffers(program.info, texture_binding);
     DefineImageBuffers(program.info, image_binding);
-    DefineTextures(program.info, texture_binding, bindings.separate_texture,
-                   bindings.texture_scaling_index);
-    DefineImages(program.info, image_binding, bindings.image_scaling_index);
+    DefineTextures(program.info, texture_binding, bindings.texture_scaling_index, bindings);
+    DefineImages(program.info, image_binding, bindings.image_scaling_index, bindings);
     DefineAttributeMemAccess(program.info);
     DefineWriteStorageCasLoopFunction(program.info);
     DefineGlobalMemoryFunctions(program);
     DefineMeshEmulationOutput();
     DefineComputeMeshPrologue();
+    DefineLoopGuard(program);
     DefineRescalingInput(program.info);
     DefineRenderArea(program.info);
 }
@@ -1804,8 +1806,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
 
 void EmitContext::DefineRescalingInput(const Info& info) {
     if (UsesMeshPushConstants()) {
-        DefineRescalingInputPushConstant(info.uses_render_area &&
-                                        profile.unified_descriptor_binding);
+        DefineRescalingInputPushConstant(info);
         if (info.uses_rescaling_uniform && !profile.unified_descriptor_binding) {
             DefineRescalingInputUniformConstant();
         }
@@ -1815,13 +1816,13 @@ void EmitContext::DefineRescalingInput(const Info& info) {
         return;
     }
     if (profile.unified_descriptor_binding) {
-        DefineRescalingInputPushConstant();
+        DefineRescalingInputPushConstant(info);
     } else {
         DefineRescalingInputUniformConstant();
     }
 }
 
-void EmitContext::DefineRescalingInputPushConstant(bool mesh_render_area) {
+void EmitContext::DefineRescalingInputPushConstant(const Info& info) {
     boost::container::static_vector<Id, 5> members{};
     u32 member_index{0};
 
@@ -1839,7 +1840,11 @@ void EmitContext::DefineRescalingInputPushConstant(bool mesh_render_area) {
         members.push_back(F32[1]);
         rescaling_downfactor_member_index = member_index++;
     }
-    if (mesh_render_area) {
+    const u32 area_offset = UsesMeshPushConstants() ? MESH_EMULATION_RENDER_AREA_OFFSET
+                                                   : render_area_offset;
+    const bool with_render_area =
+        info.uses_render_area && profile.unified_descriptor_binding && area_offset != 0;
+    if (with_render_area) {
         members.push_back(F32[4]);
         render_are_member_index = member_index++;
     }
@@ -1865,9 +1870,9 @@ void EmitContext::DefineRescalingInputPushConstant(bool mesh_render_area) {
                        static_cast<u32>(offsetof(RescalingLayout, down_factor)));
         MemberName(push_constant_struct, rescaling_downfactor_member_index, "down_factor");
     }
-    if (mesh_render_area) {
+    if (with_render_area) {
         MemberDecorate(push_constant_struct, render_are_member_index, spv::Decoration::Offset,
-                       MESH_EMULATION_RENDER_AREA_OFFSET);
+                       area_offset);
         MemberName(push_constant_struct, render_are_member_index, "render_area");
     }
     if (UsesMeshPushConstants()) {
@@ -1878,7 +1883,7 @@ void EmitContext::DefineRescalingInputPushConstant(bool mesh_render_area) {
     const Id pointer_type{TypePointer(spv::StorageClass::PushConstant, push_constant_struct)};
     rescaling_push_constants = AddGlobalVariable(pointer_type, spv::StorageClass::PushConstant);
     Name(rescaling_push_constants, "rescaling_push_constants");
-    if (mesh_render_area) {
+    if (with_render_area) {
         render_area_push_constant = rescaling_push_constants;
     }
 
@@ -1899,7 +1904,7 @@ void EmitContext::DefineRescalingInputUniformConstant() {
 }
 
 void EmitContext::DefineRenderArea(const Info& info) {
-    if (!info.uses_render_area || UsesMeshPushConstants()) {
+    if (!info.uses_render_area || UsesMeshPushConstants() || Sirit::ValidId(render_area_push_constant)) {
         return;
     }
 
@@ -1914,7 +1919,8 @@ void EmitContext::DefineRenderArea(const Info& info) {
         Decorate(push_constant_struct, spv::Decoration::Block);
         Name(push_constant_struct, "RenderAreaInfo");
 
-        MemberDecorate(push_constant_struct, render_are_member_index, spv::Decoration::Offset, 0);
+        MemberDecorate(push_constant_struct, render_are_member_index, spv::Decoration::Offset,
+                       render_area_offset);
         MemberName(push_constant_struct, render_are_member_index, "render_area");
 
         const Id pointer_type{TypePointer(spv::StorageClass::PushConstant, push_constant_struct)};
@@ -2048,6 +2054,10 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     IR::Type used_types{profile.support_descriptor_aliasing ? info.used_storage_buffer_types
                                                             : IR::Type::U32};
     used_types |= IR::Type::U32;
+    if (profile.support_descriptor_aliasing && profile.support_float32_atomic_add &&
+        info.uses_atomic_f32_add) {
+        used_types |= IR::Type::F32;
+    }
     if (profile.support_int8 && profile.support_storage_buffer_8bit &&
         True(used_types & IR::Type::U8)) {
         DefineSsbos(*this, storage_types.U8, &StorageDefinitions::U8, info, binding, U8,
@@ -2194,8 +2204,8 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
     }
 }
 
-void EmitContext::DefineTextures(const Info& info, u32& binding, u32& separate_binding,
-                                 u32& scaling_index) {
+void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_index,
+                                 Bindings& bindings) {
     textures.reserve(info.texture_descriptors.size());
     const bool graphics_stage{stage != Stage::Compute && stage != Stage::Task &&
                               stage != Stage::Mesh};
@@ -2207,12 +2217,57 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& separate_b
             AddCapability(spv::Capability::Sampled1D);
         }
         const Id sampled_type{TypeSampledImage(image_type)};
+        if (desc.is_pool) {
+            // The texture pool as an array of images of the type this descriptor samples (each
+            // pool texture's type aliases the same binding), and the sampler pool. The binding
+            // and rescaling bit the descriptor would take stay unused, so the others keep theirs.
+            if (profile.supported_spirv < 0x00010500) {
+                AddExtension("SPV_EXT_descriptor_indexing");
+            }
+            AddCapability(spv::Capability::RuntimeDescriptorArray);
+            const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
+            const Id id{AddGlobalVariable(
+                TypePointer(spv::StorageClass::UniformConstant, TypeRuntimeArray(image_type)),
+                spv::StorageClass::UniformConstant)};
+            Decorate(id, spv::Decoration::Binding, bindings.pool_texture_binding);
+            Decorate(id, spv::Decoration::DescriptorSet, bindings.pool_set);
+            Name(id, NameOf(stage, desc, "pool_tex"));
+            if (!pool_samplers.value) {
+                const Id sampler_type{TypeSampler()};
+                pool_sampler_pointer = TypePointer(spv::StorageClass::UniformConstant, sampler_type);
+                pool_samplers = AddGlobalVariable(
+                    TypePointer(spv::StorageClass::UniformConstant, TypeRuntimeArray(sampler_type)),
+                    spv::StorageClass::UniformConstant);
+                Decorate(pool_samplers, spv::Decoration::Binding, bindings.pool_sampler_binding);
+                Decorate(pool_samplers, spv::Decoration::DescriptorSet, bindings.pool_set);
+                Name(pool_samplers, "pool_samp");
+                if (profile.supported_spirv >= 0x00010400) {
+                    interfaces.push_back(pool_samplers);
+                }
+            }
+            textures.push_back({
+                .id = id,
+                .sampled_type = sampled_type,
+                .pointer_type = pointer_type,
+                .image_type = image_type,
+                .count = 1,
+                .is_multisample = desc.is_multisample,
+                .is_integer = desc.is_integer,
+                .is_pool = true,
+            });
+            if (profile.supported_spirv >= 0x00010400) {
+                interfaces.push_back(id);
+            }
+            ++binding;
+            ++scaling_index;
+            continue;
+        }
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, sampled_type)};
         const Id desc_type{DescType(*this, sampled_type, pointer_type, desc.count)};
         const Id id{AddGlobalVariable(desc_type, spv::StorageClass::UniformConstant)};
         const bool separate{profile.separate_texture_arrays && graphics_stage &&
                             IsSeparateTextureArray(desc)};
-        Decorate(id, spv::Decoration::Binding, separate ? separate_binding++ : binding);
+        Decorate(id, spv::Decoration::Binding, separate ? bindings.separate_texture++ : binding);
         Decorate(id, spv::Decoration::DescriptorSet, separate ? 1U : 0U);
         Name(id, NameOf(stage, desc, "tex"));
         textures.push_back({
@@ -2237,7 +2292,110 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& separate_b
     }
 }
 
-void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_index) {
+static Id U32StorageBlock(EmitContext& ctx) {
+    auto& type = ctx.storage_types.U32;
+    if (!Sirit::ValidId(type.array)) {
+        const Id array{ctx.TypeRuntimeArray(ctx.U32[1])};
+        ctx.Decorate(array, spv::Decoration::ArrayStride, 4U);
+        const Id block{ctx.TypeStruct(array)};
+        ctx.Decorate(block, spv::Decoration::Block);
+        ctx.MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+        type.array = ctx.TypePointer(spv::StorageClass::StorageBuffer, block);
+        type.element = ctx.TypePointer(spv::StorageClass::StorageBuffer, ctx.U32[1]);
+    }
+    return type.array;
+}
+
+static void DefinePoolAccess(EmitContext& ctx, ImageDefinition& image, const ImageDescriptor& desc,
+                             const Bindings& bindings, bool coherent) {
+    const auto storage = spv::StorageClass::StorageBuffer;
+    const auto uniform = spv::StorageClass::UniformConstant;
+    const bool non_uniform = ctx.profile.support_storage_image_array_nonuniform_indexing;
+    if (!ctx.pool_image_kinds.value) {
+        ctx.pool_image_kinds = ctx.AddGlobalVariable(U32StorageBlock(ctx), storage);
+        ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::NonWritable);
+        ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::DescriptorSet, bindings.pool_set);
+        ctx.Decorate(ctx.pool_image_kinds, spv::Decoration::Binding, bindings.pool_image_kinds_binding);
+        if (ctx.profile.supported_spirv >= 0x00010400) {
+            ctx.interfaces.push_back(ctx.pool_image_kinds);
+        }
+    }
+    std::array<Id, 3> variables{image.id};
+    std::array<Id, 3> types{image.image_type};
+    const std::array colors{ctx.F32[4], ctx.U32[4], ctx.S32[4]};
+    for (size_t i = 1; i < types.size(); ++i) {
+        types[i] = ImageType(ctx, desc, i == 1 ? ctx.U32[1] : ctx.S32[1]);
+        variables[i] = ctx.AddGlobalVariable(
+            ctx.TypePointer(uniform, ctx.TypeRuntimeArray(types[i])), uniform);
+        ctx.Decorate(variables[i], spv::Decoration::DescriptorSet, bindings.pool_set);
+        ctx.Decorate(variables[i], spv::Decoration::Binding, bindings.pool_image_binding);
+        if (coherent) {
+            ctx.Decorate(variables[i], spv::Decoration::Coherent);
+        }
+        if (ctx.profile.supported_spirv >= 0x00010400) {
+            ctx.interfaces.push_back(variables[i]);
+        }
+    }
+    const Id coords_type = desc.type == TextureType::Color1D ? ctx.U32[1]
+                         : desc.type == TextureType::ColorArray2D || desc.type == TextureType::Color3D
+                             ? ctx.U32[3] : ctx.U32[2];
+    const auto define = [&](bool write) {
+        const Id result{write ? ctx.void_id : ctx.U32[4]};
+        const Id signature{write ? ctx.TypeFunction(result, ctx.U32[1], coords_type, ctx.U32[4])
+                                 : ctx.TypeFunction(result, ctx.U32[1], coords_type)};
+        const Id function{ctx.OpFunction(result, spv::FunctionControlMask::MaskNone, signature)};
+        const Id handle{ctx.OpFunctionParameter(ctx.U32[1])};
+        const Id coords{ctx.OpFunctionParameter(coords_type)};
+        const Id color{write ? ctx.OpFunctionParameter(ctx.U32[4]) : Id{}};
+        ctx.AddLabel();
+        const Id slot{ctx.OpBitwiseAnd(ctx.U32[1], handle, ctx.Const(0xfffffU))};
+        const Id kind{ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(ctx.TypePointer(storage, ctx.U32[1]),
+                                    ctx.pool_image_kinds, ctx.u32_zero_value, slot))};
+        if (non_uniform) {
+            ctx.Decorate(slot, spv::Decoration::NonUniform);
+            ctx.non_uniform_ids.insert(slot.value);
+            ctx.uses_nonuniform_storage_image = true;
+        }
+        const std::array cases{ctx.OpLabel(), ctx.OpLabel(), ctx.OpLabel()};
+        const Id merge{ctx.OpLabel()};
+        ctx.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        ctx.OpSwitch(kind, cases[0], std::array{Sirit::Literal{1U}, Sirit::Literal{2U}},
+                     std::array{cases[1], cases[2]});
+        for (size_t i = 0; i < cases.size(); ++i) {
+            ctx.AddLabel(cases[i]);
+            const Id ptr{ctx.OpAccessChain(ctx.TypePointer(uniform, types[i]), variables[i], slot)};
+            const Id view{ctx.OpLoad(types[i], ptr)};
+            if (non_uniform) {
+                ctx.Decorate(ptr, spv::Decoration::NonUniform);
+                ctx.Decorate(view, spv::Decoration::NonUniform);
+            }
+            if (write) {
+                ctx.OpImageWrite(view, coords, i == 1 ? color : ctx.OpBitcast(colors[i], color));
+                ctx.OpBranch(merge);
+            } else {
+                const Id value{ctx.OpImageRead(colors[i], view, coords)};
+                ctx.OpReturnValue(i == 1 ? value : ctx.OpBitcast(ctx.U32[4], value));
+            }
+        }
+        ctx.AddLabel(merge);
+        if (write) {
+            ctx.OpReturn();
+        } else {
+            ctx.OpUnreachable();
+        }
+        ctx.OpFunctionEnd();
+        return function;
+    };
+    if (desc.is_written) {
+        image.pool_write = define(true);
+    }
+    if (desc.is_read && ctx.profile.support_typeless_image_loads) {
+        image.pool_read = define(false);
+    }
+}
+
+void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_index,
+                               const Bindings& bindings) {
     images.reserve(info.image_descriptors.size());
     for (const ImageDescriptor& desc : info.image_descriptors) {
         const StorageSampled sampled{
@@ -2252,6 +2410,41 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
             AddCapability(spv::Capability::Image1D);
         }
         const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, image_type)};
+        if (desc.is_pool) {
+            // The image pool as an array of images of this descriptor's type (each pool image's
+            // type aliases the same binding). The binding and rescaling bit the descriptor would
+            // take stay unused, so the others keep theirs.
+            if (profile.supported_spirv < 0x00010500) {
+                AddExtension("SPV_EXT_descriptor_indexing");
+            }
+            AddCapability(spv::Capability::RuntimeDescriptorArray);
+            const Id id{AddGlobalVariable(
+                TypePointer(spv::StorageClass::UniformConstant, TypeRuntimeArray(image_type)),
+                spv::StorageClass::UniformConstant)};
+            Decorate(id, spv::Decoration::Binding, bindings.pool_image_binding);
+            Decorate(id, spv::Decoration::DescriptorSet, bindings.pool_set);
+            Name(id, NameOf(stage, desc, "pool_img"));
+            if (info.requires_coherent_image_memory) {
+                Decorate(id, spv::Decoration::Coherent);
+            }
+            images.push_back({
+                .id = id,
+                .image_type = image_type,
+                .pointer_type = pointer_type,
+                .count = 1,
+                .is_integer = desc.is_integer,
+                .is_pool = true,
+            });
+            if (profile.supported_spirv >= 0x00010400) {
+                interfaces.push_back(id);
+            }
+            if (desc.format == ImageFormat::Typeless && !desc.is_integer) {
+                DefinePoolAccess(*this, images.back(), desc, bindings, info.requires_coherent_image_memory);
+            }
+            ++binding;
+            ++scaling_index;
+            continue;
+        }
         const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
         Decorate(id, spv::Decoration::Binding, binding);
         Decorate(id, spv::Decoration::DescriptorSet, 0U);
@@ -2645,6 +2838,32 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     }
 }
 
+void EmitContext::DefineLoopGuard(const IR::Program& program) {
+    if (runtime_info.loop_guard_binding == ~0U || Settings::values.disable_shader_loop_safety_checks ||
+        std::ranges::none_of(program.syntax_list, [](const IR::AbstractSyntaxNode& node) {
+            return node.type == IR::AbstractSyntaxNode::Type::Repeat;
+        })) {
+        return;
+    }
+    // (Sirit shares identical types: the u32 storage buffer type of the program's own storage
+    // buffers is decorated already, as in DefineMeshEmulationOutput)
+    AddExtension("SPV_KHR_storage_buffer_storage_class");
+    const Id buffer{AddGlobalVariable(U32StorageBlock(*this), spv::StorageClass::StorageBuffer)};
+    Decorate(buffer, spv::Decoration::Binding, runtime_info.loop_guard_binding);
+    Decorate(buffer, spv::Decoration::DescriptorSet, 0U);
+    Name(buffer, "loop_guard");
+    if (profile.supported_spirv >= 0x00010400) {
+        interfaces.push_back(buffer);
+    }
+    loop_guard_buffer = buffer;
+    loop_guard_word_pointer = TypePointer(spv::StorageClass::StorageBuffer, U32[1]);
+    loop_guard_flag = AddGlobalVariable(TypePointer(spv::StorageClass::Private, U32[1]),
+                                        spv::StorageClass::Private, u32_zero_value);
+    if (profile.supported_spirv >= 0x00010400) {
+        interfaces.push_back(loop_guard_flag);
+    }
+}
+
 void EmitContext::DefineMeshEmulationOutput() {
     if ((stage != Stage::Mesh && stage != Stage::Task) || !runtime_info.mesh_as_compute) {
         return;
@@ -2654,15 +2873,7 @@ void EmitContext::DefineMeshEmulationOutput() {
     // Sirit shares identical types, so reuse the u32 storage buffer type when the program's own
     // storage buffers declared it: decorating it again would be invalid SPIR-V.
     AddExtension("SPV_KHR_storage_buffer_storage_class");
-    Id struct_pointer{storage_types.U32.array};
-    if (!Sirit::ValidId(struct_pointer)) {
-        const Id array_type{TypeRuntimeArray(U32[1])};
-        Decorate(array_type, spv::Decoration::ArrayStride, 4U);
-        const Id struct_type{TypeStruct(array_type)};
-        Decorate(struct_type, spv::Decoration::Block);
-        MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
-        struct_pointer = TypePointer(spv::StorageClass::StorageBuffer, struct_type);
-    }
+    const Id struct_pointer{U32StorageBlock(*this)};
     const auto define = [&](u32 binding, std::string_view name) {
         const Id buffer{AddGlobalVariable(struct_pointer, spv::StorageClass::StorageBuffer)};
         Decorate(buffer, spv::Decoration::Binding, binding);
@@ -2680,6 +2891,9 @@ void EmitContext::DefineMeshEmulationOutput() {
             define(runtime_info.mesh_task_payload_binding, "mesh_emulation_task_payload");
     }
     if (stage == Stage::Task) {
+        if (runtime_info.mesh_base_from_output) {
+            mesh_output_buffer = define(runtime_info.mesh_output_binding, "task_arguments");
+        }
         return;
     }
     mesh_output_buffer = define(runtime_info.mesh_output_binding, "mesh_emulation_output");

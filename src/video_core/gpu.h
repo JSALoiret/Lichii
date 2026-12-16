@@ -247,7 +247,7 @@ public:
                           std::vector<Service::Nvidia::NvFence>&& fences,
                           std::function<void()> on_composited = {});
 
-    [[nodiscard]] bool WaitForComposite();
+    [[nodiscard]] bool WaitForComposite(const std::function<bool()>& yield_guest = {});
 
     std::vector<u8> GetAppletCaptureBuffer();
 

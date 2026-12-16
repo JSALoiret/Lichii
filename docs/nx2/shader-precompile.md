@@ -41,7 +41,7 @@ Frames that parse but don't inflate, and frames too large to read, are counted a
 | Graphics stage translation | Previous stage outputs, vertex attribute types, topology, transform feedback, depth mode, render target formats (`RuntimeInfo`, the graphics key) | No. Without the draw state the SPIR-V isn't the one a draw asks for. |
 | Graphics pipeline compile | The whole graphics key: blend, depth, rasterizer, vertex input, dynamic state flags | No, except for states the player's own records hold. The option never invents a state. |
 
-The Direct NVN path (`nvn_direct`, `nvn_recompile.c`) isn't on nx2: it lives on `nvn-direct/lichii`. Its translation cache keys a program by its key plus primitive inputs, stage, depth mode and vertex input types, and translation reads constant buffer words and texture types at the draw. So the same split applies: compute programs could be seeded from the game files with guessed reads, and graphics stages can't. That is follow-up work on that branch.
+Direct NVN has a separate compute warmup path (`vk_nvn_direct_precache.cpp`). It uses the game's shader archives and the Direct replay's pipeline cache, not the standard renderer's cache. Graphics translation still needs draw-time information such as constant buffer words, texture types and primitive inputs. The replay can prewarm previously observed pipelines, but the game files alone do not describe those draws.
 
 ## Expected benefit
 

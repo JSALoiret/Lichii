@@ -189,7 +189,7 @@ class MainWindow : public QMainWindow {
 
 public:
     void UpdateUITheme();
-    explicit MainWindow(bool has_broken_vulkan);
+    explicit MainWindow(bool has_broken_vulkan, bool relaunch_global_settings);
     ~MainWindow() override;
 
     bool DropAction(QDropEvent* event);
@@ -537,6 +537,11 @@ private:
     /// An icon picked in Game Settings goes into the NUP or NX file; edit opens the file's editor.
     void WriteArchiveFromSettings(u64 title_id, const std::string& game_path,
                                   const std::optional<QByteArray>& icon, bool edit);
+    /// Starts a fresh Lichii that waits for this one to exit, then boots `filename` with the same
+    /// user dir, profile and environment: the NVN direct renderer of an earlier game in this
+    /// process could not be reset (Core::NvnHook::DirectNeedsFreshProcess). Returns whether it
+    /// started.
+    bool RelaunchForGame(const QString& filename, StartGameType type);
     void OnGameListNxTool(const std::string& game_path, void (NxTools::*tool)(const std::string&));
     void OnGameListEditNxMetadata(const std::string& game_path);
     bool CanWriteNxMetadata();
@@ -762,6 +767,7 @@ private:
 
     // Last game booted, used for multi-process apps
     QString last_filename_booted;
+    StartGameType current_game_start_type{StartGameType::Normal};
 
     // Applets
     QtAmiiboSettingsDialog* cabinet_applet = nullptr;

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -225,6 +226,9 @@ Swapchain::Swapchain(
     , device{device_}
     , scheduler{scheduler_}
 {
+    if (const char* trace = std::getenv("EDEN_NX2_PRESENT_TIMINGS")) {
+        trace_present_timings = std::string_view{trace} == "1";
+    }
     if (!Create(surface, width_, height_, requested.format, requested.colorSpace)) {
         LOG_ERROR(Render_Vulkan, "Initial swapchain creation failed: surface has zero extent");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
@@ -260,11 +264,23 @@ bool Swapchain::Create(
 
     // Submitted work may still wait on the old acquire/present semaphores; destroying them under
     // it loses the device on MoltenVK (window moved to a display with a different scale).
+    // NVN2 direct mode: the device-wide wait under the submit lock could wait
+    // forever, as a replay queue may wait for an event a later submission signals, which the lock
+    // keeps out; the semaphores are only used by Lichii's own submissions and presents (the
+    // graphics and present queues; the replay's other queues are left alone).
     if (swapchain) {
         const WaitScope waiting{*this, "device idle before recreating the swapchain", 0,
                                 scheduler.CurrentTick()};
         std::scoped_lock lock{scheduler.submit_mutex};
-        const VkResult result = device.GetLogical().WaitIdle();
+        VkResult result{};
+        if (device.IsNvnDirect()) {
+            result = device.GetGraphicsQueue().WaitIdle();
+            if (result == VK_SUCCESS) {
+                result = device.GetPresentQueue().WaitIdle();
+            }
+        } else {
+            result = device.GetLogical().WaitIdle();
+        }
         if (result == VK_ERROR_DEVICE_LOST) {
             device.ReportLoss();
         }
@@ -295,7 +311,26 @@ std::unique_lock<std::mutex> Swapchain::LockForUse() {
 }
 
 bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
-    const auto began = std::chrono::steady_clock::now();
+    auto began = std::chrono::steady_clock::now();
+    if (trace_present_timings) {
+        if (timings.frames == 300 && timings.generation == Generation()) {
+            const auto mean = [this](auto d) {
+                return std::chrono::duration<double, std::milli>(d).count() / timings.frames;
+            };
+            LOG_INFO(Render_Vulkan,
+                     "Present timings: {} frames, {} cap {} Hz, wall ms/frame: interval {:.3f}, "
+                     "acquire {:.3f}, image reuse and pacing {:.3f}, queue lock {:.3f}, present {:.3f}",
+                     timings.frames, string_VkPresentModeKHR(present_mode),
+                     Settings::HostFrameRateCap(Tegra::g_nx2_ampere.load(std::memory_order_relaxed)),
+                     mean(began - timings.start), mean(timings.acquire), mean(timings.reuse),
+                     mean(timings.queue_lock), mean(timings.present));
+            timings = {};
+            began = std::chrono::steady_clock::now();
+        }
+        if (!timings.frames || timings.generation != Generation()) {
+            timings = {.generation = Generation(), .start = began};
+        }
+    }
     const VkResult result = [this] {
         const auto use_lock = LockForUse();
         return device.GetLogical().AcquireNextImageKHR(*swapchain, ACQUIRE_TIMEOUT_NS,
@@ -320,6 +355,8 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
         throw vk::Exception(result);
     }
 
+    const auto acquired = trace_present_timings ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
     const WaitScope waiting{*this, "scheduler wait for the image's last use", image_index,
                             resource_ticks[image_index]};
     const auto wait_with_frame_pacing = [this, may_flush, game_frame_presents] {
@@ -339,6 +376,10 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
     wait_with_frame_pacing();
 #endif
 
+    if (trace_present_timings) {
+        timings.acquire += acquired - began;
+        timings.reuse += std::chrono::steady_clock::now() - acquired;
+    }
     resource_ticks[image_index] = scheduler.CurrentTick();
 
     // A suboptimal acquire still acquired an image and signals its semaphore: present it, and let
@@ -376,11 +417,18 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         .pResults = nullptr,
     };
     const WaitScope waiting{*this, "vkQueuePresentKHR", image_index, scheduler.CurrentTick()};
+    const auto locking = trace_present_timings ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
     const auto use_lock = LockForUse();
     std::scoped_lock lock{scheduler.submit_mutex};
     bool accepted = false;
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
+    if (trace_present_timings) {
+        timings.queue_lock += began - locking;
+        timings.present += std::chrono::steady_clock::now() - began;
+        ++timings.frames;
+    }
     const PresentResult outcome = ClassifyPresent(result);
     is_outdated |= RecreateAfterPresent(outcome);
     switch (outcome) {

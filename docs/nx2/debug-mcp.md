@@ -159,7 +159,7 @@ server is on but idle, its thread sleeps in `epoll`/IOCP.
 **`frame_times`** `{seconds?, refresh_hz?}` waits for `seconds` (default 5, > 0, at most 60),
 interruptible on shutdown like `status`. It measures intervals between guest presents inside
 that window, not display scanout or GPU execution time. `frames` counts those intervals;
-`mean_ms`, `fps` (1000 / mean), `p50_ms`, `p90_ms`, `p99_ms`, `min_ms`, `max_ms` describe them.
+`mean_ms`, `fps` (1000 / mean), `p50_ms`, `p90_ms`, `p95_ms`, `p99_ms`, `min_ms`, `max_ms` describe them.
 Percentiles interpolate between sorted samples. `vsync_buckets` gives fractions (0 to 1) under
 keys `1`, `2`, `3`, `4+`, using boundaries 1.5, 2.5 and 3.5 refresh intervals (`refresh_hz`
 defaults to 60 and must be positive). `stutters` counts intervals strictly above twice the

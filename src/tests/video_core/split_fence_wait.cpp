@@ -19,8 +19,10 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/hle/service/nvdrv/nvdata.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/fence_manager.h"
+#include "video_core/framebuffer_config.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
@@ -337,6 +339,24 @@ TEST_CASE("Destroying the fence manager stops the fencing thread before its func
         std::abort();
     }
     REQUIRE_FALSE(submission.called_after_destroy.load());
+}
+
+TEST_CASE("A guest waiting for a composite can yield until cancellation",
+          "[video_core][gpu_sync_request]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Tegra::GPU gpu{system, true, false};
+    unsigned yields{};
+    const auto yield = [&] {
+        ++yields;
+        gpu.NotifyShutdown();
+        return true;
+    };
+    CHECK(gpu.WaitForComposite(yield));
+    CHECK(yields == 0);
+    gpu.RequestComposite({}, {});
+    CHECK_FALSE(gpu.WaitForComposite(yield));
+    CHECK(yields == 1);
 }
 
 TEST_CASE("A failed GPU sync request releases its waiter and stops the session",

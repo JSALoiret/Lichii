@@ -861,7 +861,10 @@ void ConfigureDialog::SetupGraphics(int graphics) {
             AdvancedSection{
                 tr("Performance"),
                 {},
-                {QStringLiteral("force_max_clock|%1|%2")
+                {QStringLiteral("nvn_direct_renderer|%1|%2")
+                     .arg(tr("NVN direct renderer (experimental)"),
+                          tr("Vulkan only. Takes effect at the next game launch")),
+                 QStringLiteral("force_max_clock|%1|%2")
                      .arg(tr("Force maximum GPU clocks"), tr("Uses more power")),
                  QStringLiteral("render_thread|%1|%2")
                      .arg(tr("Render thread"), tr("Splits Vulkan recording onto a separate core"))},

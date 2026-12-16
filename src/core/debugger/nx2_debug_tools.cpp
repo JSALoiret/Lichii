@@ -302,6 +302,7 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
             {"fps", mean > 0.0 ? 1000.0 / mean : 0.0},
             {"p50_ms", median},
             {"p90_ms", percentile(0.9)},
+            {"p95_ms", percentile(0.95)},
             {"p99_ms", percentile(0.99)},
             {"max_ms", frames == 0 ? 0.0 : intervals.back()},
             {"min_ms", frames == 0 ? 0.0 : intervals.front()},
@@ -326,8 +327,10 @@ Png CaptureScreenshot(System& system, u32 height, std::chrono::seconds timeout,
     const auto pixels = std::make_shared<std::vector<u8>>(size_t{layout.width} * layout.height * 4);
     const auto done = std::make_shared<std::promise<bool>>();
     auto future = done->get_future();
-    renderer.RequestScreenshot(
-        pixels->data(), [pixels, done](bool invert_y) { done->set_value(invert_y); }, layout);
+    if (!renderer.RequestScreenshot(
+            pixels->data(), [pixels, done](bool invert_y) { done->set_value(invert_y); }, layout)) {
+        throw std::runtime_error{"a screenshot is already pending: no frame was presented since"};
+    }
     if (!WaitReady(stop, future, timeout)) {
         throw std::runtime_error{fmt::format(
             "no frame was presented within {} s (paused or loading?)", timeout.count())};

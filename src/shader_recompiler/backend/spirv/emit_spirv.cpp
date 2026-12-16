@@ -160,8 +160,26 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
     }
 }
 
+void RecordComputeLoopExit(EmitContext& ctx, const IR::Block& merge, const IR::Block* repeat,
+                           Id requested) {
+    const auto predecessors = merge.ImmPredecessors();
+    if (predecessors.size() > 1) {
+        std::vector<Id> operands;
+        operands.reserve(2 * predecessors.size());
+        for (const auto* predecessor : predecessors) {
+            operands.push_back(predecessor == repeat ? requested : ctx.false_value);
+            operands.push_back(predecessor->Definition<Id>());
+        }
+        requested = ctx.OpPhi(ctx.U1, std::span<const Id>{operands});
+    }
+    const Id previous{ctx.OpLoad(ctx.U32[1], ctx.loop_guard_flag)};
+    ctx.OpStore(ctx.loop_guard_flag, ctx.OpSelect(ctx.U32[1], requested, ctx.Const(1u), previous));
+}
+
 void Traverse(EmitContext& ctx, IR::Program& program) {
     IR::Block* current_block{};
+    IR::Block* repeat_block{};
+    Id repeat_requested{};
     for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
@@ -178,8 +196,17 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
-            for (IR::Inst& inst : node.data.block->Instructions()) {
-                EmitInst(ctx, &inst);
+            auto inst = current_block->begin();
+            if (repeat_block) {
+                while (inst != current_block->end() && inst->GetOpcode() == IR::Opcode::Phi) {
+                    EmitInst(ctx, &*inst);
+                    ++inst;
+                }
+                RecordComputeLoopExit(ctx, *current_block, repeat_block, repeat_requested);
+                repeat_block = nullptr;
+            }
+            for (; inst != current_block->end(); ++inst) {
+                EmitInst(ctx, &*inst);
             }
             break;
         }
@@ -225,6 +252,19 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
 
                 const Id safety_cond{
                     ctx.OpSGreaterThanEqual(ctx.U1, new_counter, ctx.u32_zero_value)};
+                if (Sirit::ValidId(ctx.loop_guard_flag)) {
+                    if (program.stage == Stage::Compute) {
+                        repeat_block = current_block;
+                        repeat_requested = cond;
+                    } else {
+                        const Id fired{ctx.OpLogicalAnd(ctx.U1, cond,
+                                                       ctx.OpLogicalNot(ctx.U1, safety_cond))};
+                        const Id previous{ctx.OpLoad(ctx.U32[1], ctx.loop_guard_flag)};
+                        const Id note{ctx.OpSelect(ctx.U32[1], fired, ctx.Const(1u),
+                                                   ctx.u32_zero_value)};
+                        ctx.OpStore(ctx.loop_guard_flag, ctx.OpBitwiseOr(ctx.U32[1], previous, note));
+                    }
+                }
                 cond = ctx.OpLogicalAnd(ctx.U1, cond, safety_cond);
             }
             const Id loop_header_label{node.data.repeat.loop_header->Definition<Id>()};
@@ -233,6 +273,21 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             break;
         }
         case IR::AbstractSyntaxNode::Type::Return:
+            if (Sirit::ValidId(ctx.loop_guard_flag)) {
+                // RuntimeInfo::loop_guard_binding: set when a loop's safety check ended a loop
+                const Id fired{ctx.OpINotEqual(ctx.U1, ctx.OpLoad(ctx.U32[1], ctx.loop_guard_flag),
+                                               ctx.u32_zero_value)};
+                const Id note_label{ctx.OpLabel()};
+                const Id noted_label{ctx.OpLabel()};
+                ctx.OpSelectionMerge(noted_label, spv::SelectionControlMask::MaskNone);
+                ctx.OpBranchConditional(fired, note_label, noted_label);
+                ctx.AddLabel(note_label);
+                ctx.OpStore(ctx.OpAccessChain(ctx.loop_guard_word_pointer, ctx.loop_guard_buffer,
+                                              ctx.u32_zero_value, ctx.u32_zero_value),
+                            ctx.Const(1u));
+                ctx.OpBranch(noted_label);
+                ctx.AddLabel(noted_label);
+            }
             ctx.OpReturn();
             break;
         case IR::AbstractSyntaxNode::Type::Unreachable:
@@ -650,7 +705,8 @@ void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::
             return;
         }
         if (opcode == spv::Op::OpGroupNonUniformShuffleXor ||
-            opcode == spv::Op::OpGroupNonUniformQuadBroadcast) {
+            opcode == spv::Op::OpGroupNonUniformQuadBroadcast ||
+            opcode == spv::Op::OpAtomicIAdd) {
             const auto it{std::ranges::find(rewrites, code[offset + 2],
                                             &std::pair<u32, spv::Op>::first)};
             if (it != rewrites.end()) {

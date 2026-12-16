@@ -102,11 +102,14 @@ constexpr u32 MESH_EMULATION_ARGS_BASE = 8;
 constexpr u32 MESH_EMULATION_ARGS_TASKS = 9;
 constexpr u32 MESH_EMULATION_ARGS_WORDS = 10;
 
+enum class MeshDistribution { SharedArena, DedicatedOutputIndirect };
+
 /// Distribution pass (one invocation) between the task and mesh dispatches, set 0: payload
 /// buffer (binding 0), offsets (1: first mesh workgroup of each task), arguments (2) and
-/// the arena counter (3). A draw can share its argument buffer across chunks, with one indirect
+/// the arena counter or bounded task arguments (3). A draw can share its argument buffer across chunks, with one indirect
 /// draw at the first chunk's draw arguments. Mesh workgroups that do not fit the arena are not
 /// dispatched.
-[[nodiscard]] std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile);
+[[nodiscard]] std::vector<u32> EmitMeshEmulationDistribution(
+    const Profile& profile, MeshDistribution mode = MeshDistribution::SharedArena);
 
 } // namespace Shader::Backend::SPIRV

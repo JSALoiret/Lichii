@@ -433,6 +433,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "shaders of recent sessions are built there and the rest in the background or when "
               "the game first needs them.\nLoading takes longer and uses more memory, about 0.3 "
               "MB per shader, up to a quarter of the RAM. Takes effect when a game starts."));
+    INSERT(Settings, nvn_direct_renderer, tr("NVN direct renderer (experimental)"),
+           tr("Replays NVN graphics calls on Vulkan. Some games may render incorrectly or crash.\n"
+              "Unsupported games use the standard renderer. The status bar shows why. If the "
+              "renderer cannot reset between games, Lichii restarts once to try again."));
     INSERT(Settings, native_async_draws, tr("Switch 2 draws and compute with unbuilt shaders:"),
            tr("Only applies when \"Don't wait for shaders that are still compiling\" is on. Decides "
               "what Switch 2 work does when its pipeline is still building. Only work that redraws "

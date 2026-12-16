@@ -138,6 +138,7 @@
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QPointer>
+#include <QProcess>
 #include <QProgressDialog>
 #include <QScreen>
 #include <QSet>
@@ -261,6 +262,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/savedata_factory.h"
 #include "core/loader/nx.h"
+#include "core/nvn_hook.h"
 
 #include "core/tools/renderdoc.h"
 
@@ -586,7 +588,7 @@ bool WriteNextendoProfile(Service::Account::ProfileManager& manager, const Commo
 
 } // namespace
 
-MainWindow::MainWindow(bool has_broken_vulkan)
+MainWindow::MainWindow(bool has_broken_vulkan, bool relaunch_global_settings)
     : ui{std::make_unique<Ui::MainWindow>()},
       input_subsystem{std::make_shared<InputCommon::InputSubsystem>()}, user_data_migrator{this} {
     QtCommon::Init(this);
@@ -882,6 +884,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     if (launch) {
         const auto& lp = *launch;
+        user_flag_cmd_line =
+            lp.selected_user && QtCommon::system->GetProfileManager().UserExistsIndex(*lp.selected_user);
 
         // Override fullscreen setting if gamepath or argument is provided
         if (!lp.filepath.empty() || lp.fullscreen) {
@@ -890,7 +894,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
         if (!lp.filepath.empty()) {
             BootGame(QString::fromStdString(lp.filepath), ApplicationAppletParameters(),
-                     StartGameType::Normal, BootScanWait::FullScan);
+                     relaunch_global_settings ? StartGameType::Global : StartGameType::Normal,
+                     BootScanWait::FullScan);
         } else if (lp.launch_setup) {
             LaunchFirmwareApplet(u64(Service::AM::AppletProgramId::Starter), std::nullopt);
         } else if (!launch_home && lp.launch_hlaunch) {
@@ -2963,6 +2968,13 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         Loader::GetLoader(*QtCommon::system, v_file, params.program_id, params.program_index);
 
     per_game_auto_preset = false;
+    bool loaded_game_settings = false;
+    SCOPE_EXIT {
+        if (loaded_game_settings && !emulation_running) {
+            Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
+            QtCommon::system->HIDCore().ReloadInputDevices();
+        }
+    };
     if (loader != nullptr && loader->ReadProgramId(title_id) == Loader::ResultStatus::Success &&
         type == StartGameType::Normal) {
         // Load per game settings
@@ -2973,6 +2985,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                                           : fmt::format("{:016X}", title_id);
         QtConfig per_game_config(config_file_name, Config::ConfigType::PerGameConfig);
         per_game_auto_preset = per_game_config.IsAutoGraphicsPreset();
+        loaded_game_settings = true;
         QtCommon::system->HIDCore().ReloadInputDevices();
         QtCommon::system->ApplySettings();
     }
@@ -3008,6 +3021,13 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     // game startup only. If the user stops emulation and starts a new one, go back to the expected
     // behavior of asking.
     user_flag_cmd_line = false;
+
+    if (params.program_id == 0 && params.program_index == 0 &&
+        params.launch_type == Service::AM::LaunchType::FrontendInitiated &&
+        Core::NvnHook::DirectNeedsFreshProcess() && RelaunchForGame(filename, type)) {
+        close_pending = true;
+        return;
+    }
 
     FileSys::VirtualFile prepared_romfs;
     if (loader && loader->GetFileType() == Loader::FileType::DeconstructedRomDirectory) {
@@ -3067,6 +3087,31 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         return;
     }
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
+
+    if (const auto choice = Core::NvnHook::Choice(); Core::NvnHook::IsFallback(choice)) {
+        using Core::NvnHook::RendererChoice;
+        const QString reason = [&] {
+            switch (choice) {
+            case RendererChoice::NotBuilt:
+                return tr("this build does not include it");
+            case RendererChoice::NotVulkan:
+                return tr("it needs the Vulkan graphics API");
+            case RendererChoice::Not64Bit:
+                return tr("the game is 32-bit");
+            case RendererChoice::NoNvn:
+                return tr("the game does not use NVN");
+            case RendererChoice::NoFastmem:
+                return tr("it needs a usable fastmem arena");
+            case RendererChoice::NotReset:
+                return tr("an earlier game used it and it could not be reset");
+            case RendererChoice::ReplayFailed:
+            default:
+                return tr("it could not start on this GPU");
+            }
+        }();
+        statusBar()->showMessage(
+            tr("NVN direct renderer not used (%1): normal renderer").arg(reason));
+    }
 
     const auto report_program_id = QtCommon::system->GetApplicationProcessProgramID();
     booted_program_id = report_program_id != 0 ? report_program_id : title_id;
@@ -3181,8 +3226,10 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     });
 
     QtCommon::system->RegisterApplicationChangedCallback([this](u64 changed_program_id) {
-        if (QtCommon::emu_thread)
+        // NVN Direct keeps the replay cache adopted at boot, not a per-subprogram Maxwell cache.
+        if (QtCommon::emu_thread && !Core::NvnHook::IsDirect(Core::NvnHook::Choice())) {
             QtCommon::emu_thread->RequestDiskShaderCacheReload(changed_program_id);
+        }
 
         QMetaObject::invokeMethod(
             this, [this, changed_program_id] { this->OnApplicationChanged(changed_program_id); },
@@ -3275,6 +3322,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                             QString::fromStdString(title_version));
     loading_screen->show();
 
+    current_game_start_type = type;
     emulation_running = true;
     fullscreen_hint_shown = false;
     update_input_timer.setInterval(default_input_update_timeout);
@@ -3546,6 +3594,7 @@ void MainWindow::OnEmulationStopped() {
     loading_screen->Clear();
     launcher->SetInlineEmulation(false);
     tas_action->setText({});
+    statusBar()->clearMessage();
     input_subsystem->GetTas()->Stop();
     OnTasStateChanged();
     render_window->FinalizeCamera();
@@ -4695,6 +4744,50 @@ void MainWindow::OnStartGame() {
     Common::FeralGamemode::Start();
 }
 
+bool MainWindow::RelaunchForGame(const QString& filename, StartGameType type) {
+    const QString appimage = qEnvironmentVariable("APPIMAGE");
+    const QString program =
+        appimage.isEmpty() ? QCoreApplication::applicationFilePath() : appimage;
+    QStringList arguments{QStringLiteral("-g"), filename, QStringLiteral("-u"),
+                          QString::number(Settings::values.current_user.GetValue())};
+    if (ui->action_Fullscreen->isChecked()) {
+        arguments << QStringLiteral("-f");
+    }
+    auto environment = UpdateDialog::RestartEnvironment();
+    environment.insert(QStringLiteral("LICHII_RELAUNCH_WAIT_PID"),
+                       QString::number(QCoreApplication::applicationPid()));
+    environment.insert(QStringLiteral("LICHII_RELAUNCH_GLOBAL_SETTINGS"),
+                       type == StartGameType::Global ? QStringLiteral("1") : QStringLiteral("0"));
+    QStringList carried;
+    const auto inherited_environment = QProcessEnvironment::systemEnvironment();
+    for (const auto& key : inherited_environment.keys()) {
+        if (key.startsWith(QStringLiteral("EDEN_NX2_"))) {
+            environment.insert(key, inherited_environment.value(key));
+            carried << key;
+        }
+    }
+    carried.sort();
+    LOG_INFO(Frontend,
+             "Relaunching Lichii for {}: the NVN direct renderer of an earlier game in this "
+             "process could not be reset. User dir {}, working dir {}, "
+             "environment carried: {}",
+             filename.toStdString(), Common::FS::GetEdenPathString(Common::FS::EdenPath::EdenDir),
+             QDir::currentPath().toStdString(),
+             carried.isEmpty() ? std::string{"no EDEN_NX2_* variables"}
+                               : carried.join(QStringLiteral(" ")).toStdString());
+    QProcess process;
+    process.setProgram(program);
+    process.setArguments(arguments);
+    process.setWorkingDirectory(QDir::currentPath());
+    process.setProcessEnvironment(environment);
+    if (!process.startDetached()) {
+        LOG_ERROR(Frontend, "Could not relaunch {}: {}; the game falls back to GPU emulation",
+                  program.toStdString(), process.errorString().toStdString());
+        return false;
+    }
+    return true;
+}
+
 void MainWindow::OnRestartGame() {
     if (!QtCommon::system->IsPoweredOn()) {
         return;
@@ -4704,7 +4797,7 @@ void MainWindow::OnRestartGame() {
         // Make a copy since ShutdownGame edits game_path
         const auto current_game = QString(current_game_path);
         ShutdownGame(tr("%1 starts again when this finishes").arg(current_game_title));
-        BootGame(current_game, ApplicationAppletParameters());
+        BootGame(current_game, ApplicationAppletParameters(), current_game_start_type);
     }
 }
 
@@ -6829,8 +6922,14 @@ void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path
         !Settings::values.use_disk_shader_cache.GetValue()) {
         return;
     }
-    const auto stale = ShaderWarm::WarmFilesStale(warm_file);
-    const bool pending = ShaderWarm::WarmPending(title_id);
+    const bool native = Core::NvnHook::DirectRequested();
+    auto stale = ShaderWarm::WarmFilesStale(warm_file);
+    if (!stale && native && ShaderWarm::NativeWarmFilesStale(title_id)) {
+        stale = "NVN Direct precache is missing or outdated";
+    }
+    // Ask is a per-game choice. Either renderer's completed precache means the game was
+    // precached before; the renderer that actually boots still checks its own files and stamp.
+    const bool pending = ShaderWarm::WarmPending(title_id) && ShaderWarm::WarmPending(title_id, true);
     if (!pending && !stale) {
         // Precached before: the renderer runs it again only when the driver or the file changed.
         ShaderWarm::RequestWarmBeforeStart(true);
@@ -6868,7 +6967,8 @@ void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path
         });
         dialog.Start();
         dialog.exec();
-        if (!std::filesystem::exists(warm_file, ec)) {
+        if (!std::filesystem::exists(warm_file, ec) &&
+            (!native || ShaderWarm::NativeWarmFilesStale(title_id))) {
             return;
         }
     }

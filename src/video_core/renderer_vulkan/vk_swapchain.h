@@ -301,6 +301,13 @@ private:
     std::condition_variable use_cv;
     std::atomic<u32> use_requests{}; ///< Threads in LockForUse; WaitForPresent lets them in first.
     std::atomic<u64> generation{};
+    bool trace_present_timings{};
+    struct {
+        u64 generation{};
+        u32 frames{};
+        std::chrono::steady_clock::duration acquire{}, reuse{}, queue_lock{}, present{};
+        std::chrono::steady_clock::time_point start{};
+    } timings;
 
     WaitWatch wait_watch;
     std::mutex watchdog_mutex;

@@ -236,11 +236,21 @@ struct GPU::Impl {
         return current_sync_fence.load(std::memory_order_relaxed);
     }
 
-    bool WaitForSyncOperation(const u64 fence) {
+    bool WaitForSyncOperation(const u64 fence, const std::function<bool()>& yield_guest = {}) {
         if (fence == 0) {
             return false;
         }
         std::unique_lock lck{sync_request_mutex};
+        if (yield_guest) {
+            while (CurrentSyncRequestFence() < fence && !sync_requests_dropped) {
+                lck.unlock();
+                if (!yield_guest()) {
+                    return false;
+                }
+                lck.lock();
+            }
+            return CurrentSyncRequestFence() >= fence;
+        }
         if (CurrentSyncRequestFence() < fence && !sync_requests_dropped) {
             ++sync_request_waiters;
             SCOPE_EXIT {
@@ -636,7 +646,7 @@ struct GPU::Impl {
             std::move(done));
     }
 
-    bool WaitForComposite() {
+    bool WaitForComposite(const std::function<bool()>& yield_guest) {
         const u64 fence = pending_composite_fence;
         if (fence == 0) {
             return !sync_request_failed.load(std::memory_order_acquire);
@@ -645,7 +655,7 @@ struct GPU::Impl {
         if (shutting_down.load(std::memory_order_relaxed)) {
             return !sync_request_failed.load(std::memory_order_acquire);
         }
-        return WaitForSyncOperation(fence);
+        return WaitForSyncOperation(fence, yield_guest);
     }
 
     std::vector<u8> GetAppletCaptureBuffer() {
@@ -872,8 +882,8 @@ void GPU::RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
     impl->RequestComposite(std::move(layers), std::move(fences), std::move(on_composited));
 }
 
-bool GPU::WaitForComposite() {
-    return impl->WaitForComposite();
+bool GPU::WaitForComposite(const std::function<bool()>& yield_guest) {
+    return impl->WaitForComposite(yield_guest);
 }
 
 std::vector<u8> GPU::GetAppletCaptureBuffer() {

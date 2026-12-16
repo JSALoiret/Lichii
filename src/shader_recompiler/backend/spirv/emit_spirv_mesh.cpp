@@ -780,7 +780,8 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
     return module.Assemble();
 }
 
-std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
+std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile, MeshDistribution mode) {
+    const bool indirect = mode == MeshDistribution::DedicatedOutputIndirect;
     Sirit::Module module{profile.supported_spirv};
     module.AddCapability(spv::Capability::Shader);
     module.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
@@ -810,7 +811,7 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     const Id payload{define_buffer(0, "payload")};
     const Id offsets{define_buffer(1, "offsets")};
     const Id args{define_buffer(2, "args")};
-    const Id counter{define_buffer(3, "arena_counter")};
+    const Id counter{define_buffer(3, indirect ? "task_arguments" : "arena_counter")};
 
     constexpr u32 num_constants{sizeof(MeshEmulationDistributionConstants) / sizeof(u32)};
     std::array<Id, num_constants> members;
@@ -842,7 +843,10 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
         return module.OpLoad(u32_type, module.OpAccessChain(constant_u32, constants,
                                                             constant(member)));
     };
-    const Id tasks{push(0)};
+    const Id max_tasks{push(0)};
+    const Id tasks{indirect ? module.OpUMin(u32_type, max_tasks,
+                                            module.OpLoad(u32_type, word(counter, constant(0))))
+                            : max_tasks};
     const Id payload_words{push(1)};
     const Id capacity_words{push(2)};
     const Id block_words{push(3)};
@@ -888,16 +892,18 @@ std::vector<u32> EmitMeshEmulationDistribution(const Profile& profile) {
     // The counter keeps growing past the end, so the host sees how much the submission needed.
     // It saturates instead of wrapping, which would hand later draws blocks already given out.
     const Id total{module.OpLoad(u32_type, total_var)};
-    const Id base{module.OpLoad(u32_type, word(counter, constant(0)))};
-    const Id headroom{module.OpISub(u32_type, constant(~0U), base)};
-    module.OpStore(word(counter, constant(0)),
-                   module.OpSelect(u32_type,
-                                   module.OpUGreaterThan(bool_type, total,
-                                                         module.OpUDiv(u32_type, headroom,
-                                                                       block_words)),
-                                   constant(~0U),
-                                   module.OpIAdd(u32_type, base,
-                                                 module.OpIMul(u32_type, total, block_words))));
+    const Id base{indirect ? constant(0) : module.OpLoad(u32_type, word(counter, constant(0)))};
+    if (!indirect) {
+        const Id headroom{module.OpISub(u32_type, constant(~0U), base)};
+        module.OpStore(word(counter, constant(0)),
+                       module.OpSelect(u32_type,
+                                       module.OpUGreaterThan(bool_type, total,
+                                                             module.OpUDiv(u32_type, headroom,
+                                                                           block_words)),
+                                       constant(~0U),
+                                       module.OpIAdd(u32_type, base,
+                                                     module.OpIMul(u32_type, total, block_words))));
+    }
     const Id room{module.OpSelect(u32_type, module.OpULessThan(bool_type, base, capacity_words),
                                   module.OpISub(u32_type, capacity_words, base), constant(0))};
     constexpr u32 draw{MESH_EMULATION_DRAW_ARGS_OFFSET / 4};

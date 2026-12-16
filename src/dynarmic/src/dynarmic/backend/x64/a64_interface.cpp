@@ -699,7 +699,8 @@ private:
             // LocationDescriptor ctor() does important ops (like tflags) do not skip
             auto const arch_descriptor = A64::LocationDescriptor{descriptor};
             ir_block.Reset(arch_descriptor);
-            A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+            A64::Translate(ir_block, arch_descriptor, get_code,
+                           {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct, true, conf.block_entry_hook});
             Optimization::Optimize(ir_block, conf, cache->polyfill_options);
 
             // Another core may have emitted this exact block while we translated; avoid taking

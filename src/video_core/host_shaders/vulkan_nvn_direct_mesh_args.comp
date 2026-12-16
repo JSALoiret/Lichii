@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Output {
+    uint words[];
+};
+layout(push_constant) uniform PushConstants {
+    uint offset;
+    uint vertices;
+    uint max_groups;
+    uint draw_number;
+    uint volume;
+};
+
+void main() {
+    uint groups, first;
+    if (volume != 0) {
+        uint x = words[offset + 8];
+        uint y = words[offset + 9];
+        uint z = words[offset + 10];
+        groups = 0;
+        first = 0;
+        if (y != 0 && z != 0 && x <= max_groups / y / z) {
+            groups = x * y * z;
+        }
+    } else {
+        groups = words[offset];
+        first = words[offset + 1];
+    }
+    if ((draw_number != 0 && draw_number > words[offset + 2]) ||
+        groups > max_groups || (groups != 0 && first > 0xffffffffu - (groups - 1))) {
+        groups = 0;
+    }
+    words[offset] = groups;
+    words[offset + 1] = 1;
+    words[offset + 2] = 1;
+    words[offset + 3] = first;
+    words[offset + 4] = groups * vertices;
+    words[offset + 5] = 1;
+    words[offset + 6] = 0;
+    words[offset + 7] = 0;
+}

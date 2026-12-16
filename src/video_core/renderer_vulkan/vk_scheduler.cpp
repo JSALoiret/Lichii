@@ -1333,7 +1333,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     InvalidateState();
 
     const u64 signal_value = master_semaphore->NextTick();
-    Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
+    const VkSemaphore wait_timeline = std::exchange(next_wait_timeline, VkSemaphore{});
+    Record([signal_semaphore, wait_semaphore, wait_timeline, wait_value = next_wait_value,
+            signal_value, this](vk::CommandBuffer cmdbuf) {
         VkCommandBuffer upload_handle = VK_NULL_HANDLE;
         if (upload_cmdbuf_active) {
             if (upload_cmdbuf_has_writes) {
@@ -1379,7 +1381,8 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
 
         std::scoped_lock lock{submit_mutex};
         switch (const VkResult result = master_semaphore->SubmitQueue(
-                    cmdbuf, upload_handle, signal_semaphore, wait_semaphore, signal_value)) {
+                    cmdbuf, upload_handle, signal_semaphore, wait_semaphore, wait_timeline,
+                    wait_value, signal_value)) {
         case VK_SUCCESS:
             // Log successful queue submission
             if (GPU::Logging::IsActive() &&
