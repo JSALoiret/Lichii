@@ -17,6 +17,8 @@ struct Bindings {
     /// Push-constant offset of the render area: 0 its own block, else a member at that offset,
     /// in the rescaling block when the stage uses both (NVN direct mode's layout)
     u32 render_area_offset{};
+    /// Bindings in descriptor set 1 (Profile::separate_texture_arrays).
+    u32 separate_texture{};
 };
 
 } // namespace Shader::Backend

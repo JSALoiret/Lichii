@@ -116,6 +116,9 @@ typedef struct nvn_direct_shader {
     uint32_t per_primitive_outputs; ///< mesh: generic outputs written per primitive
     uint32_t ssbo_align;       ///< storage buffers are bound at their address rounded down to this
     uint32_t uses_render_area; ///< graphics: reads the render area (NVN_DIRECT_RENDER_AREA_OFFSET)
+    /// Votes, ballots, shuffles or a demoted barrier: the stage needs the guest's 32-lane warp as
+    /// its subgroup (vka_pso.c pins it where the driver allows)
+    uint32_t uses_warp_ops;
     /// Handle programs (Shader::Info::handle_programs) and the storage buffers they read, as words:
     /// program count, then each program's length and words; storage buffer count, then each one's
     /// cbuf index, cbuf offset and indirect offset (~0: none). NULL when the shader has none

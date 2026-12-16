@@ -166,6 +166,13 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
         switch (node.type) {
         case IR::AbstractSyntaxNode::Type::Block: {
             const Id label{node.data.block->Definition<Id>()};
+            if (!Sirit::ValidId(label)) {
+                // Only the blocks of program.blocks get a label. One RemoveUnreachableBlocks took
+                // out (a block no other block reaches, such as the one after a call that never
+                // returns) keeps its place in the syntax list, and later nodes may use its values,
+                // so the program can't be emitted.
+                throw NotImplementedException("Block removed from the program");
+            }
             if (current_block) {
                 ctx.OpBranch(label);
             }
@@ -261,7 +268,20 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
     }
 }
 
+// Definitions are ids of the module being emitted. Those an earlier emission of this program
+// left are ids of another module: clear them, so that each emission starts as the first did and a
+// pseudo-operation is only taken as defined by its parent in this one. Nothing defines an
+// instruction before DefineMain.
+void ClearDefinitions(IR::Program& program) {
+    for (IR::Block* const block : program.blocks) {
+        for (IR::Inst& inst : block->Instructions()) {
+            inst.SetDefinition(Id{});
+        }
+    }
+}
+
 Id DefineMain(EmitContext& ctx, IR::Program& program) {
+    ClearDefinitions(program);
     const Id void_function{ctx.TypeFunction(ctx.void_id)};
     const Id main{ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function)};
     for (IR::Block* const block : program.blocks) {
@@ -305,6 +325,18 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         execution_model = spv::ExecutionModel::GLCompute;
         ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, workgroup_size[0],
                              workgroup_size[1], workgroup_size[2]);
+        // The staged software HMMA and the 8x8 tile HMMA wait on subgroup barriers that need every
+        // lane of the warp, and a call may follow a closed If; only maximal reconvergence
+        // guarantees the lanes rejoin there.
+        const bool tile_hmma =
+            ctx.tensor_scratch_word.has_value() &&
+            (ctx.profile.support_cooperative_hmma_8x8x8 ||
+             ctx.profile.support_cooperative_hmma_8x8x16);
+        if ((Sirit::ValidId(ctx.software_hmma_stage) || tile_hmma) &&
+            ctx.profile.support_maximal_reconvergence) {
+            ctx.AddExtension("SPV_KHR_maximal_reconvergence");
+            ctx.AddExecutionMode(main, spv::ExecutionMode::MaximallyReconvergesKHR);
+        }
         break;
     }
     case Stage::VertexB:
@@ -467,7 +499,8 @@ void SetupDenormControl(const Profile& profile, const IR::Program& program, Emit
         } else {
             // Same as fp32, no need to warn as most drivers will flush by default
         }
-    } else if (info.uses_fp16_denorms_preserve) {
+    } else if (info.uses_fp16_denorms_preserve || ctx.tile_fp16_denorm_preserve) {
+        // The 8x8x16 cooperative tiles round to fp16 natively (emit_spirv_tensor.cpp).
         if (profile.support_fp16_denorm_preserve) {
             ctx.AddCapability(spv::Capability::DenormPreserve);
             ctx.AddExecutionMode(main_func, spv::ExecutionMode::DenormPreserve, 16U);
@@ -620,7 +653,11 @@ void PatchPhiNodes(IR::Program& program, EmitContext& ctx) {
                     ++phi_index;
                 }
                 IR::Inst* phi = phi_instructions[phi_index];
-                return { ctx.Def(phi->Arg(phi_arg)), parent };
+                const Id value{ctx.Def(phi->Arg(phi_arg))};
+                if (!Sirit::ValidId(value)) {
+                    throw LogicError("Phi operand {} has no definition", phi_arg);
+                }
+                return {value, parent};
             });
         }
 
@@ -699,6 +736,27 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
                                 UsesCooperativeHmma(profile, program)};
     EmitContext ctx{profile, runtime_info, program, bindings, cooperative_hmma};
     ctx.tensor_scratch_word = tensor_scratch_word;
+    if (tensor_scratch_word && !profile.support_cooperative_hmma_8x8x8 &&
+        !profile.support_cooperative_hmma_8x8x16) {
+        ctx.hmma_chained_results = FindChainedHmmaResults(program);
+        if (profile.support_cooperative_hmma_16x16x16) {
+            ctx.hmma_pairs = FindHmmaPairs(program, ctx.hmma_chained_results);
+            for (const auto& [first, second] : ctx.hmma_pairs) {
+                ctx.hmma_pair_seconds.insert(second);
+            }
+        }
+        ctx.hmma_operand_sources = FindHmmaOperandSources(program, ctx.hmma_pairs);
+        if (!HmmaEmissionOrderHolds(program, ctx.hmma_chained_results, ctx.hmma_pairs,
+                                    ctx.hmma_operand_sources)) {
+            LOG_WARNING(Shader_SPIRV,
+                        "HMMA matrix reuse would precede its source; shader keeps the plain "
+                        "cooperative path");
+            ctx.hmma_chained_results.clear();
+            ctx.hmma_pairs.clear();
+            ctx.hmma_pair_seconds.clear();
+            ctx.hmma_operand_sources.clear();
+        }
+    }
     DefineSoftwareMatrixFunctions(ctx, program);
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program, ctx, main);
@@ -756,28 +814,41 @@ void EmitPhiMove(EmitContext&) {
     throw LogicError("Unreachable instruction");
 }
 
-void EmitGetZeroFromOp(EmitContext&) {
-    throw LogicError("Unreachable instruction");
+namespace {
+// A pseudo-operation is emitted by its parent, which defines it; the parent comes first, so by
+// the time the pseudo-operation is reached it has its definition from this emission. One
+// without a definition was not emitted by its parent.
+void CheckPseudoOperation(IR::Inst* inst) {
+    if (!Sirit::ValidId(inst->Definition<Id>())) {
+        const IR::Inst* const parent{inst->Arg(0).TryInstRecursive()};
+        throw LogicError("{} was not defined by its parent {}", inst->GetOpcode(),
+                         parent ? IR::NameOf(parent->GetOpcode()) : "(not an instruction)");
+    }
+}
+} // Anonymous namespace
+
+void EmitGetZeroFromOp(EmitContext&, IR::Inst* inst) {
+    CheckPseudoOperation(inst);
 }
 
-void EmitGetSignFromOp(EmitContext&) {
-    throw LogicError("Unreachable instruction");
+void EmitGetSignFromOp(EmitContext&, IR::Inst* inst) {
+    CheckPseudoOperation(inst);
 }
 
-void EmitGetCarryFromOp(EmitContext&) {
-    throw LogicError("Unreachable instruction");
+void EmitGetCarryFromOp(EmitContext&, IR::Inst* inst) {
+    CheckPseudoOperation(inst);
 }
 
-void EmitGetOverflowFromOp(EmitContext&) {
-    throw LogicError("Unreachable instruction");
+void EmitGetOverflowFromOp(EmitContext&, IR::Inst* inst) {
+    CheckPseudoOperation(inst);
 }
 
-void EmitGetSparseFromOp(EmitContext&) {
-    throw LogicError("Unreachable instruction");
+void EmitGetSparseFromOp(EmitContext&, IR::Inst* inst) {
+    CheckPseudoOperation(inst);
 }
 
-void EmitGetInBoundsFromOp(EmitContext&) {
-    throw LogicError("Unreachable instruction");
+void EmitGetInBoundsFromOp(EmitContext&, IR::Inst* inst) {
+    CheckPseudoOperation(inst);
 }
 
 } // namespace Shader::Backend::SPIRV

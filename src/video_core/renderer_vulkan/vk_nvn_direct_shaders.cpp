@@ -692,6 +692,11 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
     }
     shader.ssbo_align = static_cast<u32>(host_info.min_ssbo_alignment);
     shader.uses_render_area = info.uses_render_area ? 1 : 0;
+    shader.uses_warp_ops = info.demoted_conditional_barrier || info.uses_subgroup_vote ||
+                                   info.uses_subgroup_invocation_id ||
+                                   info.uses_subgroup_shuffles || info.uses_subgroup_mask
+                               ? 1
+                               : 0;
     if (!info.handle_programs.empty()) {
         // The replay evaluates them per draw (vka_bind.c), as the GPU emulation does
         // (VideoCommon::EvaluateTextureHandle): the layout is in nvn_direct.h

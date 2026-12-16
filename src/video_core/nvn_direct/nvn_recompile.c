@@ -568,7 +568,7 @@ int vka_rc_prepare(const uint8_t* control, size_t nctl, const uint8_t* code, siz
     dmsh_vk_bind* b = rc_binds(&o, st, rc, why, sizeof why);
     uint32_t a0, c1e; rc_c1_range(rc, &a0, &c1e); uint32_t c1_len = a0 < c1e && c1e <= ncode ? c1e - a0 : 0;
     char err[200]; err[0] = 0;
-    vka_shlib* L = b && !*why ? rc_lib(key, rc_vks(st), 0, &o, b, o.desc_count, c1_len ? code + a0 : NULL, c1_len, vin_types, err, sizeof err) : NULL;
+    vka_shlib* L = b && !*why ? rc_lib(key, rc_vks(st), o.uses_warp_ops ? DMSH_VK_F_SUBGROUP : 0, &o, b, o.desc_count, c1_len ? code + a0 : NULL, c1_len, vin_types, err, sizeof err) : NULL;
     free(b); vka_shader_translated_free(&o);
     vka_shader* s = L ? vka_shader_scratch(L, key) : NULL;
     if (s) {   // at most 4 pipeline builds in the driver at once: AMD's crashed in its own thread with 22 (translations stay on every thread)
@@ -611,7 +611,7 @@ static void rc_make(rc_shader* r, uint64_t key, const nvn_direct_shader* o, cons
     dmsh_vk_bind* b = rc_binds(o, r->st, control, why, whyn);
     if (*why) g_unplaced++;   // a record the replay cannot fill: the shader is refused (vka_shader.c refusal) after this line
     char err[200] = "";
-    uint16_t flags = ((r->st == 1 && prim_inputs) || (r->st == 7 && r->prim) ? DMSH_VK_F_MESH_PRIM : 0) | (o->uses_render_area ? VKA_F_RENDER_AREA : 0);
+    uint16_t flags = ((r->st == 1 && prim_inputs) || (r->st == 7 && r->prim) ? DMSH_VK_F_MESH_PRIM : 0) | (o->uses_render_area ? VKA_F_RENDER_AREA : 0) | (o->uses_warp_ops ? DMSH_VK_F_SUBGROUP : 0);
     vka_shlib* L = b ? rc_lib(key, rc_vks(r->st), flags, o, b, o->desc_count, c1_len ? c1 : NULL, c1_len, vin_types, err, sizeof err) : NULL;
     free(b);
     if (!L) { if (!*why) snprintf(why, whyn, "%s", err); return; }

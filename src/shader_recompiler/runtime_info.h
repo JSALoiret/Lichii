@@ -97,6 +97,7 @@ struct RuntimeInfo {
     /// Fragment stage after the mesh emulation's vertex shader: PrimitiveId is the flat input at
     /// this generic location, not the built-in. ~0 when the mesh program writes no PrimitiveId.
     u32 primitive_id_location{~0U};
+    bool mesh_primitive_id_base{};
     /// Last pre-rasterization stage: generic outputs the fragment stage reads screen-linear.
     /// They are written times Position.w and the fragment stage reads them perspective-correct
     /// times FragCoord.w, so clipping a primitive close to the camera interpolates them right.
@@ -107,6 +108,9 @@ struct RuntimeInfo {
 
     bool convert_depth_mode{};
     bool force_early_z{};
+    /// Fragment stage: the guest depth buffer is 24-bit UNORM but the host stores it as a float,
+    /// so FragDepth is rounded to the 24-bit values the guest would store.
+    bool quantize_frag_depth_d24{};
 
     TessPrimitive tess_primitive{};
     TessSpacing tess_spacing{};

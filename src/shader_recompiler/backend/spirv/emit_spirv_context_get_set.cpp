@@ -12,6 +12,20 @@
 
 namespace Shader::Backend::SPIRV {
 namespace {
+Id LoadMeshEmulationBase(EmitContext& ctx) {
+    const Id pointer_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
+    return ctx.OpLoad(ctx.U32[1],
+                      ctx.OpAccessChain(pointer_type, ctx.rescaling_push_constants,
+                                        ctx.Const(ctx.mesh_base_member_index)));
+}
+
+Id LoadPrimitiveId(EmitContext& ctx) {
+    const Id id{ctx.OpLoad(ctx.U32[1], ctx.primitive_id)};
+    return ctx.runtime_info.mesh_primitive_id_base
+               ? ctx.OpIAdd(ctx.U32[1], id, LoadMeshEmulationBase(ctx))
+               : id;
+}
+
 template <typename... Args>
 Id AttrPointer(EmitContext& ctx, Id pointer_type, Id vertex, Id base, Args&&... args) {
     switch (ctx.stage) {
@@ -340,7 +354,7 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
     }
     switch (attr) {
     case IR::Attribute::PrimitiveId:
-        return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.primitive_id));
+        return ctx.OpBitcast(ctx.F32[1], LoadPrimitiveId(ctx));
     case IR::Attribute::Layer:
         return ctx.OpBitcast(ctx.F32[1], ctx.OpLoad(ctx.U32[1], ctx.layer));
     case IR::Attribute::PositionX:
@@ -397,7 +411,7 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
 Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id) {
     switch (attr) {
     case IR::Attribute::PrimitiveId:
-        return ctx.OpLoad(ctx.U32[1], ctx.primitive_id);
+        return LoadPrimitiveId(ctx);
     case IR::Attribute::InstanceId:
         if (ctx.profile.support_vertex_instance_id) {
             return ctx.OpLoad(ctx.U32[1], ctx.instance_id);
@@ -515,13 +529,43 @@ void EmitSetSampleMask(EmitContext& ctx, Id value) {
 }
 
 void EmitSetFragDepth(EmitContext& ctx, Id value) {
-    if (!ctx.runtime_info.convert_depth_mode || ctx.profile.support_native_ndc) {
-        ctx.OpStore(ctx.frag_depth, value);
-        return;
+    Id depth{value};
+    if (ctx.runtime_info.convert_depth_mode && !ctx.profile.support_native_ndc) {
+        const Id unit{ctx.Const(0.5f)};
+        depth = ctx.OpFma(ctx.F32[1], depth, unit, unit);
     }
-    const Id unit{ctx.Const(0.5f)};
-    const Id new_depth{ctx.OpFma(ctx.F32[1], value, unit, unit)};
-    ctx.OpStore(ctx.frag_depth, new_depth);
+    if (ctx.runtime_info.quantize_frag_depth_d24) {
+        // Two passes that compute the same depth a few float ULPs apart store the same D24 value
+        // on the guest, so an equal depth test between them passes there; keep that on the host.
+        // Fixed-function depth stays a float, so FragCoord.z passes through unrounded to keep
+        // matching it.
+        const Id f32{ctx.F32[1]};
+        const Id max_unorm{ctx.Const(16777215.0f)};
+        const Id half{ctx.Const(0.5f)};
+        const Id one{ctx.Const(1.0f)};
+        const Id clamped{ctx.OpNMin(f32, ctx.OpNMax(f32, depth, ctx.f32_zero_value), one)};
+        // The product can round to the wrong side of a half. d * (2^24 - 1) - guess is
+        // (d * 2^24 - guess) - d, where the first part and its sum with +-0.5 are exact, so
+        // comparing that against d picks the nearest code without relying on fma fusion.
+        const Id guess{ctx.OpRoundEven(f32, ctx.OpFMul(f32, clamped, max_unorm))};
+        const Id scaled{ctx.OpFMul(f32, clamped, ctx.Const(16777216.0f))};
+        const Id residual{ctx.OpFSub(f32, scaled, guess)};
+        const Id residual_up{ctx.OpFSub(f32, residual, half)};
+        const Id residual_down{ctx.OpFAdd(f32, residual, half)};
+        for (const Id exact : {residual, residual_up, residual_down}) {
+            ctx.Decorate(exact, spv::Decoration::NoContraction);
+        }
+        const Id up{ctx.OpFOrdGreaterThan(ctx.U1, residual_up, clamped)};
+        const Id down{ctx.OpFOrdLessThan(ctx.U1, residual_down, clamped)};
+        const Id step{ctx.OpSelect(f32, up, one,
+                                   ctx.OpSelect(f32, down, ctx.OpFNegate(f32, one),
+                                                ctx.f32_zero_value))};
+        const Id rounded{ctx.OpFDiv(f32, ctx.OpFAdd(f32, guess, step), max_unorm)};
+        const Id frag_z{ctx.OpLoad(f32, ctx.OpAccessChain(ctx.input_f32, ctx.input_position,
+                                                          ctx.Const(2u)))};
+        depth = ctx.OpSelect(f32, ctx.OpFOrdEqual(ctx.U1, depth, frag_z), depth, rounded);
+    }
+    ctx.OpStore(ctx.frag_depth, depth);
 }
 
 void EmitGetZFlag(EmitContext&) {
@@ -564,7 +608,13 @@ Id EmitWorkgroupId(EmitContext& ctx) {
         return ctx.OpCompositeConstruct(ctx.U32[3], ctx.OpLoad(ctx.U32[1], ctx.mesh_group_index),
                                         zero, zero);
     }
-    return ctx.OpLoad(ctx.U32[3], ctx.workgroup_id);
+    const Id workgroup{ctx.OpLoad(ctx.U32[3], ctx.workgroup_id)};
+    if (ctx.runtime_info.mesh_as_compute) {
+        const Id x{ctx.OpCompositeExtract(ctx.U32[1], workgroup, 0U)};
+        return ctx.OpCompositeInsert(
+            ctx.U32[3], ctx.OpIAdd(ctx.U32[1], x, LoadMeshEmulationBase(ctx)), workgroup, 0U);
+    }
+    return workgroup;
 }
 
 Id EmitLocalInvocationId(EmitContext& ctx) {

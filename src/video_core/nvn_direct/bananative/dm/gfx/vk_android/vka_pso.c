@@ -59,6 +59,8 @@ static VkShaderStageFlags stage_bit(int vks) {
                                             VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_TASK_BIT_EXT, VK_SHADER_STAGE_MESH_BIT_EXT};
     return vks >= 0 && vks < 8 ? b[vks] : 0;
 }
+// Lichii: the guest's 32-lane warp, pinned for graphics stages with warp operations (build_pso)
+static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo g_warp32 = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
 enum { MAXB = 6 * DMSH_VK_STAGE_BINDINGS };   // (task and mesh shaders take the tess control and vertex ranges: dmsh_abi_vk.h)
 typedef struct { uint32_t n; struct { uint16_t binding; uint8_t desc, pad; uint16_t count; uint16_t stages; } b[MAXB]; } lkey;
 static uint64_t g_nlayouts;
@@ -375,7 +377,11 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
         if (!mod && order[i] == 2 && k->gs_fx) mod = vka_shader_module(s, DMSH_VK_MOD_BASE);   // no module with the claim (logged): the shader as it is
         if (!mod) return 0;
         uint32_t n = P->ns++;
-        P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = (VkShaderStageFlagBits)stage_bit(s->e->stage), .module = mod, .pName = "main",
+        // Lichii: a stage with votes, ballots or shuffles (DMSH_VK_F_SUBGROUP) gets the guest's 32-lane warp where the driver can pin it, as the GPU emulation's
+        // graphics pipelines do (vk_graphics_pipeline.cpp): a narrower subgroup (Intel picks SIMD8/16 per shader) splits the warp and breaks them. DM_VK_GFX_WARP32=0 leaves the driver's size
+        const uint32_t sbit = stage_bit(s->e->stage);
+        const int warp32 = (s->e->flags & DMSH_VK_F_SUBGROUP) && (V.subgroup_req_stages & sbit) && V.subgroup_min <= 32 && 32 <= V.subgroup_max && VKA_ENV("DM_VK_GFX_WARP32", 1);
+        P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = warp32 ? &g_warp32 : NULL, .stage = (VkShaderStageFlagBits)sbit, .module = mod, .pName = "main",
                                                     .pSpecializationInfo = gl ? &P->spec : fs && P->afunc && (s->e->flags & DMSH_VK_F_ALPHA_TEST) ? &P->aspec : NULL};
     }
     uint32_t nvb = 0, nva = 0, nvd = 0;

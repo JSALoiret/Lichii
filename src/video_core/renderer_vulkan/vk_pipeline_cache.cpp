@@ -720,8 +720,50 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         device.IsCooperativeHmmaSupported() && TestCooperativeHmma(device);
     profile.support_cooperative_hmma_16x16x16 =
         !profile.support_cooperative_hmma && device.IsCooperativeHmma16x16x16Supported();
+    profile.support_cooperative_hmma_8x16x16 = !profile.support_cooperative_hmma &&
+                                               !profile.support_cooperative_hmma_16x16x16 &&
+                                               device.IsCooperativeHmma8x16x16Supported();
     if (profile.support_cooperative_hmma_16x16x16) {
         LOG_INFO(Render_Vulkan, "Guest tensor operations run on 16x16x16 cooperative matrices");
+    } else if (profile.support_cooperative_hmma_8x16x16) {
+        LOG_INFO(Render_Vulkan, "Guest tensor operations run on 8x16x16 cooperative matrices");
+    }
+    // Apple GPUs run compute in 32-lane SIMD groups, the tiles' and the staging's granularity,
+    // though MoltenVK reports a minimum subgroup size of 4; other MoltenVK hosts may run smaller
+    // subgroups.
+    constexpr u32 APPLE_VENDOR_ID = 0x106B;
+    profile.support_cooperative_hmma_8x8x8 =
+        !profile.support_cooperative_hmma && !profile.support_cooperative_hmma_16x16x16 &&
+        device.GetVendorID() == APPLE_VENDOR_ID && device.IsCooperativeHmma8x8x8Supported() &&
+        TestCooperativeHmmaTiles(device);
+    // Intel Arc A: 8x8x16 tiles with an fp32 accumulator. LICHII_INTEL_HMMA picks the path for
+    // comparisons: "tiles" (default), "staged" (software helper reading shared memory) or
+    // "software" (the plain software helper).
+    constexpr u32 INTEL_VENDOR_ID = 0x8086;
+    const std::string_view intel_hmma = [] {
+        const char* const env = std::getenv("LICHII_INTEL_HMMA");
+        return std::string_view{env ? env : "tiles"};
+    }();
+    profile.support_cooperative_hmma_8x8x16 =
+        !profile.support_cooperative_hmma && !profile.support_cooperative_hmma_16x16x16 &&
+        !profile.support_cooperative_hmma_8x16x16 && !profile.support_cooperative_hmma_8x8x8 &&
+        intel_hmma == "tiles" && device.IsCooperativeHmma8x8x16Supported() &&
+        TestCooperativeHmmaTiles(device, true);
+    // Ocarina's output network (145 HMMAs a thread): 47 ms a dispatch on an M4 Pro through
+    // shuffles, 8 ms through shared memory.
+    const bool intel_staged = device.GetVendorID() == INTEL_VENDOR_ID && intel_hmma == "staged" &&
+                              device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+    profile.software_hmma_through_shared_memory =
+        ((device.IsMoltenVK() && device.GetVendorID() == APPLE_VENDOR_ID) || intel_staged) &&
+        !profile.support_cooperative_hmma && !profile.support_cooperative_hmma_16x16x16 &&
+        !profile.support_cooperative_hmma_8x8x8 && !profile.support_cooperative_hmma_8x8x16;
+    if (device.GetVendorID() == INTEL_VENDOR_ID) {
+        LOG_INFO(Render_Vulkan, "Intel HMMA path requested: {} (8x8x16 tiles {}, available {})",
+                 intel_hmma, profile.support_cooperative_hmma_8x8x16 ? "on" : "off",
+                 device.IsCooperativeHmma8x8x16Supported() ? "yes" : "no");
+    }
+    if (profile.software_hmma_through_shared_memory) {
+        LOG_INFO(Render_Vulkan, "Software guest tensor operations read shared memory");
     }
     if (profile.has_broken_mesh_user_sgprs) {
         LOG_INFO(Render_Vulkan, "RADV before 26.2.5: native mesh shaders read the grid size to "
