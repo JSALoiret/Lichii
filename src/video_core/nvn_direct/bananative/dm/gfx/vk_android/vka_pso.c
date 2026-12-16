@@ -185,6 +185,7 @@ static _Atomic uint64_t g_save_ns_total, g_hy_draws, g_pw_wait_ns;
 _Atomic uint64_t vka_cat_ns[5];   // Fritchii: frame-path creation by kind: 0 cache probe, 1 library link, 2 whole pipeline, 3 compute, 4 waits for another thread's build
 static void pw_load(void); static void pw_start(void); static int pw_save(void); static void lib_ahead_start(void);
 static void *saver_main(void *a); static void saver_wake(void);
+static int pc_read_begin(void); static void pc_read_end(void); static _Atomic int g_pc_deferred;   // Lichii: the Intel guard (by build_begin)
 static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;   // one save at a time (the saver thread, a forced save)
 static int g_pc_parked;   // Lichii: vka_pso_park made the last save (under g_save_mu): no more, the device goes away after it
 static pthread_mutex_t g_sv_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sv_cv = PTHREAD_COND_INITIALIZER; static int g_sv_want, g_sv_up;
@@ -231,7 +232,12 @@ static void save_now(void) {
     uint64_t t = now_ns();
     uint64_t made = __atomic_load_n(&g_made, __ATOMIC_RELAXED);
     size_t n = 0; void *d = NULL;
-    if (g_pc && g_pc_path[0] && made != g_saved_at) {
+    if (g_pc && g_pc_path[0] && made != g_saved_at && !pc_read_begin()) {
+        // Lichii: a build runs and this driver crashes reading the cache meanwhile (pc_guard): the next submission tries again (vka_pso_save)
+        atomic_store(&g_pc_deferred, 1);
+        static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VLOG("pipeline cache: save put off, a pipeline is being made (this driver crashes reading the cache during a build)");
+    } else if (g_pc && g_pc_path[0] && made != g_saved_at) {
+        atomic_store(&g_pc_deferred, 0);
         // The cache grows between the size query and the copy while prewarm and optimizer threads add pipelines: the copy then answers VK_INCOMPLETE with a partial
         // blob. Tried up to 3 times with a quarter more room; only a complete copy (VK_SUCCESS) is written
         VkResult gr = VK_INCOMPLETE;
@@ -240,6 +246,7 @@ static void save_now(void) {
             n = q + q / 4; free(d); d = malloc(n); if (!d) { gr = VK_ERROR_OUT_OF_HOST_MEMORY; break; }
             gr = vk.vkGetPipelineCacheData(V.dev, g_pc, &n, d);
         }
+        pc_read_end();
         if (gr != VK_SUCCESS) { free(d); d = NULL; n = 0; static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("pipeline cache not saved: vkGetPipelineCacheData %d after 3 tries (pipelines being added meanwhile); the next save tries again", (int)gr); }
         if (d) {
             char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", g_pc_path);
@@ -280,8 +287,10 @@ void vka_pso_save(int force) {
     uint64_t t = now_ns();
     if (!force) {
         if (__atomic_load_n(&g_made, __ATOMIC_RELAXED) == g_saved_at) return;
-        uint64_t fm = __atomic_load_n(&g_frame_made, __ATOMIC_RELAXED); if (fm == g_saved_frame_at) return;
-        int s = VKA_ENV("DM_VK_PCACHE_SAVE_S", 300); if (s < 1) s = 1;
+        // Lichii: a save put off for a build in progress (pc_guard) is tried again 5 s later, even with no new frame-path pipeline
+        const int retry = atomic_load(&g_pc_deferred);
+        uint64_t fm = __atomic_load_n(&g_frame_made, __ATOMIC_RELAXED); if (fm == g_saved_frame_at && !retry) return;
+        int s = retry ? 5 : VKA_ENV("DM_VK_PCACHE_SAVE_S", 300); if (s < 1) s = 1;
         if (t - g_save_ns < (uint64_t)s * 1000000000ull) return;
         g_save_ns = t; g_saved_frame_at = fm;
         if (g_sv_up) { pthread_mutex_lock(&g_sv_mu); g_sv_want = 1; pthread_cond_signal(&g_sv_cv); pthread_mutex_unlock(&g_sv_mu); return; }
@@ -463,13 +472,43 @@ static void vka_pso_wait_dump(void) {
 }
 void crash_set_wait_dump(void (*fn)(void));
 static void build_reg(void) { crash_set_wait_dump(vka_pso_wait_dump); }
+// Lichii: Intel's Windows driver crashes in vkGetPipelineCacheData while a pipeline builds (igvk64.dll, an access violation in the copy; the
+// GPU emulation's Device::CanReadPipelineCacheDuringBuilds). There every build counts itself in g_pc_builds and a save reads the cache only when none runs: it
+// raises g_pc_reading, then backs off if a build had started (seq_cst on both sides: one of the two always sees the other). A build waits only for a copy under way.
+// DM_VK_PCACHE_GUARD=1 forces the guard on another driver, 0 turns it off
+static _Atomic int g_pc_builds, g_pc_reading;
+static int pc_guard(void) {
+    static int on = -1;
+    if (on < 0) on = (int)VKA_ENV("DM_VK_PCACHE_GUARD", V.driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS);
+    return on;
+}
+static void pc_build_enter(void) {
+    if (!pc_guard()) return;
+    for (;;) {
+        while (atomic_load(&g_pc_reading)) usleep(500);
+        atomic_fetch_add(&g_pc_builds, 1);
+        if (!atomic_load(&g_pc_reading)) return;
+        atomic_fetch_sub(&g_pc_builds, 1);
+    }
+}
+static void pc_build_leave(void) { if (pc_guard()) atomic_fetch_sub(&g_pc_builds, 1); }
+// 1: the cache may be read now (no build runs; none starts before pc_read_end)
+static int pc_read_begin(void) {
+    if (!pc_guard()) return 1;
+    atomic_store(&g_pc_reading, 1);
+    if (!atomic_load(&g_pc_builds)) return 1;
+    atomic_store(&g_pc_reading, 0);
+    return 0;
+}
+static void pc_read_end(void) { if (pc_guard()) atomic_store(&g_pc_reading, 0); }
 static int build_begin(const char *what, uint64_t vs, uint64_t fs) {
     static pthread_once_t o = PTHREAD_ONCE_INIT; pthread_once(&o, build_reg);
+    pc_build_enter();   // (Lichii: left in build_end, slot or not)
     for (int i = 0; i < NBUILD; i++) { pid_t z = 0; if (atomic_compare_exchange_strong(&g_build[i].tid, &z, -1)) {
         atomic_store(&g_build[i].what, what); atomic_store(&g_build[i].vs, vs); atomic_store(&g_build[i].fs, fs); atomic_store(&g_build[i].t0, now_ns()); atomic_store(&g_build[i].tid, gettid()); return i; } }
     return -1;
 }
-static void build_end(int i) { if (i >= 0) atomic_store(&g_build[i].tid, 0); }
+static void build_end(int i) { if (i >= 0) atomic_store(&g_build[i].tid, 0); pc_build_leave(); }
 // Lichii: the emulator shuts down and the device goes away after this. The prewarm and optimizer threads stop between pipelines (as for mtl_drain, but
 // the game submits no more, so for good); the builds in progress are waited for (bounded), then the cache and the prewarm list are saved a last time, and the saver
 // thread never saves again. 1: no build was in progress at the end
