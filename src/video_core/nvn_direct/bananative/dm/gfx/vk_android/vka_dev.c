@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -514,6 +515,43 @@ static void multi_wait(void) {   // until any NVN queue's timeline moves (or 0.5
     VkResult r = vk.vkWaitSemaphores(V.dev, &wi, 500000000ull);
     if (r && r != VK_TIMEOUT) { char w[64]; snprintf(w, sizeof w, "vkWaitSemaphores %d (the device is lost)", r); hang_declare(vka_done() + 1, vka_done(), 0, w); }
 }
+// Lichii: how the completion thread waits for the next fence (single-queue path). Intel's Windows driver was seen to wake vkWaitSemaphores late or only at its
+// timeout: Ocarina of Time's title screen ran at 4 frames a second, the replay idle ~250 ms a frame, the GPU and CPUs idle. As the GPU emulation does (gpu_thread.cpp's
+// pending poll: "with 1 ms sleeps the present waited ~17 ms a frame in Kokiri village, with 50 us ~1 ms"; vk_master_semaphore.cpp reads the counter after each wait
+// slice), the counter is read every 20 us for DM_VK_DONE_SPIN_US, then the driver is waited for in DM_VK_DONE_WAIT_US slices, the counter read after each, up to 500 ms
+// in all (the stall and hang checks' step). Defaults: spin 500 us and 500 us slices on Intel's Windows driver; elsewhere no spin and one 500 ms wait, as before.
+// Every 2000 fences the log says how they were seen: while spinning, woken by the driver, or read after a slice ended on its timeout (the driver missed the signal)
+static _Atomic uint64_t g_seen_spin, g_seen_woken, g_seen_late, g_seen_n;
+static VkResult done_wait(uint64_t want, uint64_t *v) {
+    const int intel = V.driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+    const uint64_t spin_ns = (uint64_t)VKA_ENV("DM_VK_DONE_SPIN_US", intel ? 500 : 0) * 1000ull;
+    uint64_t slice_ns = (uint64_t)VKA_ENV("DM_VK_DONE_WAIT_US", intel ? 500 : 500000) * 1000ull; if (!slice_ns) slice_ns = 1000;
+    const uint64_t t0 = now_ns();
+    int how = 0;   // 1 spin, 2 woken, 3 late
+    VkResult r = VK_TIMEOUT;
+    if (spin_ns) for (;;) {
+        vk.vkGetSemaphoreCounterValue(V.dev, V.tl, v);
+        if (*v >= want) { r = VK_SUCCESS; how = 1; break; }
+        const uint64_t t = now_ns(); if (t - t0 >= spin_ns) break;
+        while (now_ns() - t < 20000) sched_yield();
+    }
+    while (r == VK_TIMEOUT) {
+        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &V.tl, .pValues = &want};
+        r = vk.vkWaitSemaphores(V.dev, &wi, slice_ns);
+        vk.vkGetSemaphoreCounterValue(V.dev, V.tl, v);
+        if (r == VK_SUCCESS) { how = 2; break; }
+        if (r != VK_TIMEOUT) break;
+        if (*v >= want) { r = VK_SUCCESS; how = 3; break; }
+        if (now_ns() - t0 >= 500000000ull) break;
+    }
+    if (how) {
+        atomic_fetch_add(how == 1 ? &g_seen_spin : how == 2 ? &g_seen_woken : &g_seen_late, 1);
+        if (atomic_fetch_add(&g_seen_n, 1) % 2000 == 1999)
+            VLOG("GPU fences seen: %llu while spinning (%llu us), %llu woken by the driver, %llu read after a %llu us wait slice ended on its timeout (the driver missed the signal)",
+                 (unsigned long long)g_seen_spin, (unsigned long long)(spin_ns / 1000), (unsigned long long)g_seen_woken, (unsigned long long)g_seen_late, (unsigned long long)(slice_ns / 1000));
+    }
+    return r;
+}
 static void *completion_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-complete"); void vka_perf_thread(int nice); vka_perf_thread(-8);   // vka_perf.c
     uint64_t stall_t0 = 0, stall_at = 0; int stall_logged = 0;
@@ -545,9 +583,7 @@ static void *completion_main(void *arg) {
             }
         } else if (!vka_hung()) {
             VkResult r;
-            VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &V.tl, .pValues = &want};
-            r = vk.vkWaitSemaphores(V.dev, &wi, 500000000ull);
-            vk.vkGetSemaphoreCounterValue(V.dev, V.tl, &v);
+            r = done_wait(want, &v);   // (Lichii: spin, then wait slices; up to 500 ms)
             uint64_t t = now_ns();
             if (r == VK_TIMEOUT && v <= done) {   // no progress in this wait
                 if (!stall_t0 || stall_at != done) { stall_t0 = t - 500000000ull; stall_at = done; stall_logged = 0; }
