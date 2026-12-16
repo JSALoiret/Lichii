@@ -1255,6 +1255,8 @@ static VkResult cs_create(vka_shader *cs, const vka_layout *lay, const char *wha
     // On AMD's wave64 those went wrong: Ocarina of Time's large compute programs ran until their loop guards, ~150 ms a frame. DM_VK_CS_WARP32=0 leaves the driver's size
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
     if ((V.subgroup_req_stages & VK_SHADER_STAGE_COMPUTE_BIT) && VKA_ENV("DM_VK_CS_WARP32", 1)) ci.stage.pNext = &sg;
+    // Lichii: cooperative matrices (the HMMA tiles) need every lane of the subgroup, as the GPU emulation's compute pipelines ask (vk_compute_pipeline.cpp)
+    if (cs->e->flags & VKA_F_COOPMAT) ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     int bs = build_begin(what, cs->key, 0);
     VkResult r = vk.vkCreateComputePipelines(V.dev, g_pc, 1, &ci, NULL, p);
     build_end(bs);

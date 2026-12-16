@@ -697,6 +697,7 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
                                    info.uses_subgroup_shuffles || info.uses_subgroup_mask
                                ? 1
                                : 0;
+    shader.uses_cooperative_matrix = info.uses_cooperative_matrix ? 1 : 0;
     if (!info.handle_programs.empty()) {
         // The replay evaluates them per draw (vka_bind.c), as the GPU emulation does
         // (VideoCommon::EvaluateTextureHandle): the layout is in nvn_direct.h

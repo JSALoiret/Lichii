@@ -119,6 +119,8 @@ typedef struct nvn_direct_shader {
     /// Votes, ballots, shuffles or a demoted barrier: the stage needs the guest's 32-lane warp as
     /// its subgroup (vka_pso.c pins it where the driver allows)
     uint32_t uses_warp_ops;
+    /// Cooperative matrices (HMMA tiles): the compute pipeline needs full subgroups
+    uint32_t uses_cooperative_matrix;
     /// Handle programs (Shader::Info::handle_programs) and the storage buffers they read, as words:
     /// program count, then each program's length and words; storage buffer count, then each one's
     /// cbuf index, cbuf offset and indirect offset (~0: none). NULL when the shader has none

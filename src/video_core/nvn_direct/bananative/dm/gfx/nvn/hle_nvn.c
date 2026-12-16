@@ -37,6 +37,15 @@
 #include <sys/resource.h>
 #include <assert.h>
 #include <stdatomic.h>
+// Lichii: the calling thread's id for the sync log (GetCurrentThreadId on Windows, the kernel's on Linux)
+#ifdef _WIN32
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+static unsigned long nvn_log_thread_id(void) { return GetCurrentThreadId(); }
+#else
+#include <sys/syscall.h>
+#include <unistd.h>
+static unsigned long nvn_log_thread_id(void) { return (unsigned long)syscall(SYS_gettid); }
+#endif
 
 // ---------- Slot table, thunks, unimplemented stubs ----------
 typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
@@ -959,7 +968,7 @@ void nvn_wait_stats(uint64_t present_ns) {
 }
 NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     const sync_t *o = (const sync_t *)s;
-    if (sync_log()) { __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void); int pre = o->fenced && o->fence ? (o->fenced == 2 ? mtl_wait_acq : mtl_wait)(o->fence, 0) : -1; LOG("[nvn] sync log: SyncWait sync %p fenced %d fence %llu timeout %llu (done before %d) thread %lu", (void *)s, o->fenced, (unsigned long long)o->fence, (unsigned long long)timeout, pre, (unsigned long)GetCurrentThreadId()); }
+    if (sync_log()) { int pre = o->fenced && o->fence ? (o->fenced == 2 ? mtl_wait_acq : mtl_wait)(o->fence, 0) : -1; LOG("[nvn] sync log: SyncWait sync %p fenced %d fence %llu timeout %llu (done before %d) thread %lu", (void *)s, o->fenced, (unsigned long long)o->fence, (unsigned long long)timeout, pre, nvn_log_thread_id()); }
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
     if (w(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
