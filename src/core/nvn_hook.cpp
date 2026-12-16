@@ -723,7 +723,7 @@ void TraceStartup(std::string_view phase) {
              "system commit headroom {} MiB, available physical RAM {} MiB",
              phase, process_counter, memory.commit ? fmt::to_string(mib(memory.commit)) : "unavailable",
              memory.working_set ? fmt::to_string(mib(memory.working_set)) : "unavailable",
-             commit_room, physical ? fmt::to_string(mib(physical)) : "unavailable");
+             commit_room, physical ? fmt::to_string(mib(*physical)) : "unavailable");
 #else
     (void)phase;
 #endif
