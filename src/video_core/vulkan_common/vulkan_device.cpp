@@ -770,8 +770,14 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 
     if (features.shader_float16_int8.shaderFloat16 && is_intel_windows) {
         // Intel's compiler crashes when using fp16 on Astral Chain, disable it for the time being.
-        LOG_WARNING(Render_Vulkan, "Intel has broken float16 math");
-        features.shader_float16_int8.shaderFloat16 = false;
+        // EDEN_NX2_ALLOW_FLOAT16=1 keeps it (same switch as the per-game float16 setting on nx2).
+        const char* const allow_float16 = std::getenv("EDEN_NX2_ALLOW_FLOAT16");
+        if (allow_float16 != nullptr && allow_float16[0] == '1') {
+            LOG_INFO(Render_Vulkan, "Keeping float16 on Intel (EDEN_NX2_ALLOW_FLOAT16=1)");
+        } else {
+            LOG_WARNING(Render_Vulkan, "Intel has broken float16 math");
+            features.shader_float16_int8.shaderFloat16 = false;
+        }
     }
 
     has_broken_compute =
