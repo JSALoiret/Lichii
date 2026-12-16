@@ -151,6 +151,11 @@ typedef struct nvn_direct_shader {
     uint32_t primitive_id_slot;
     uint32_t ssbo_align;       ///< storage buffers are bound at their address rounded down to this
     uint32_t uses_render_area; ///< graphics: reads the render area (NVN_DIRECT_RENDER_AREA_OFFSET)
+    /// Votes, ballots, shuffles or a demoted barrier: the stage needs the guest's 32-lane warp as
+    /// its subgroup (vka_pso.c pins it where the driver allows)
+    uint32_t uses_warp_ops;
+    /// Cooperative matrices (HMMA tiles): the compute pipeline needs full subgroups
+    uint32_t uses_cooperative_matrix;
     uint32_t* mesh_vertex;
     size_t mesh_vertex_words;
     uint32_t mesh_block_words, mesh_group_vertices, mesh_topology, mesh_warp, mesh_generics;

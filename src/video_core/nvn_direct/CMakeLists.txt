@@ -96,7 +96,10 @@ target_include_directories(nvn_direct PRIVATE
     ${BN}/gfx/nvn
     ${BN}/host
 )
-target_compile_definitions(nvn_direct PRIVATE __ANDROID__ _GNU_SOURCE)
+# Upstream's C files only: nvn_direct_log.cpp includes Lichii's headers, where __ANDROID__ makes
+# Boost.Predef include <endian.h>, which Windows does not have.
+target_compile_definitions(nvn_direct PRIVATE $<$<COMPILE_LANGUAGE:C>:__ANDROID__>
+                                              $<$<COMPILE_LANGUAGE:C>:_GNU_SOURCE>)
 # Every C file's static variables in the sections nvn_direct_reset returns to their initial values:
 # on ELF the linker collects them (nvn_direct.ld, in every binary that links the library), on COFF
 # the compiler (nvn_direct_state.h; MSVC's form below)

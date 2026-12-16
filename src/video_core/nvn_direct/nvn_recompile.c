@@ -631,7 +631,7 @@ static void rc_make(rc_shader* r, uint64_t key, const nvn_direct_shader* o, cons
     dmsh_vk_bind* b = rc_binds(o, r->st, control, why, whyn);
     if (*why) g_unplaced++;   // a record the replay cannot fill: the shader is refused (vka_shader.c refusal) after this line
     char err[200] = "";
-    uint16_t flags = ((r->st == 1 && prim_inputs) || (r->st == 7 && r->prim) ? DMSH_VK_F_MESH_PRIM : 0) | (o->uses_render_area ? VKA_F_RENDER_AREA : 0);
+    uint16_t flags = ((r->st == 1 && prim_inputs) || (r->st == 7 && r->prim) ? DMSH_VK_F_MESH_PRIM : 0) | (o->uses_render_area ? VKA_F_RENDER_AREA : 0) | (o->uses_warp_ops ? DMSH_VK_F_SUBGROUP : 0) | (o->uses_cooperative_matrix ? VKA_F_COOPMAT : 0);
     const int host_stage = o->mesh_vertex || o->task_distribution ? DMSH_VK_STAGE_CS : rc_vks(r->st);
     vka_shlib* L = b ? rc_lib(key, host_stage, flags, o, b, o->desc_count, c1_len ? c1 : NULL, c1_len, vin_types, err, sizeof err) : NULL;
     free(b);
@@ -901,7 +901,7 @@ static int rc_ahead_make(uint64_t key, const uint8_t* code, uint32_t size, const
     uint32_t a, e;
     rc_c1_range(control, &a, &e);
     const uint32_t c1_len = a < e && e <= size ? e - a : 0;
-    vka_shlib* L = b && !*why ? rc_lib(key, rc_vks(st), 0, o, b, o->desc_count,
+    vka_shlib* L = b && !*why ? rc_lib(key, rc_vks(st), (uint16_t)((o->uses_warp_ops ? DMSH_VK_F_SUBGROUP : 0) | (o->uses_cooperative_matrix ? VKA_F_COOPMAT : 0)), o, b, o->desc_count,
                                        c1_len ? code + a : NULL, c1_len, vin_types, err, sizeof err) : NULL;
     free(b);
     vka_shader* s = L ? vka_shader_scratch(L, key) : NULL;

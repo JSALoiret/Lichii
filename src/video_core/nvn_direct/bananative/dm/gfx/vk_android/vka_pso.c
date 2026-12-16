@@ -360,6 +360,8 @@ static void fout_masks(const vka_shader *fs, const vka_gkey *k, uint32_t *um, ui
     }
 }
 // 0 = a stage's module is missing (logged by vka_shader_module)
+// Lichii: the guest's 32-lane warp, pinned for graphics stages with warp operations (build_pso)
+static const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo g_warp32 = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
 static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
     memset(P, 0, sizeof *P);
     // Stages: vertex, tess control, tess evaluation, geometry, fragment; the GL depth constant on the last of the first four. A mesh pipeline (NVN2 task and mesh programs,
@@ -381,7 +383,11 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
         if (!mod && order[i] == 2 && k->gs_fx) mod = vka_shader_module(s, DMSH_VK_MOD_BASE);   // no module with the claim (logged): the shader as it is
         if (!mod) return 0;
         uint32_t n = P->ns++;
-        P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = (VkShaderStageFlagBits)stage_bit(s->e->stage), .module = mod, .pName = "main",
+        // Lichii: a stage with votes, ballots or shuffles (DMSH_VK_F_SUBGROUP) gets the guest's 32-lane warp where the driver can pin it, as the GPU emulation's
+        // graphics pipelines do (vk_graphics_pipeline.cpp): a narrower subgroup (Intel picks SIMD8/16 per shader) splits the warp and breaks them. DM_VK_GFX_WARP32=0 leaves the driver's size
+        const uint32_t sbit = stage_bit(s->e->stage);
+        const int warp32 = (s->e->flags & DMSH_VK_F_SUBGROUP) && (V.subgroup_req_stages & sbit) && V.subgroup_min <= 32 && 32 <= V.subgroup_max && VKA_ENV("DM_VK_GFX_WARP32", 1);
+        P->ss[n] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = warp32 ? &g_warp32 : NULL, .stage = (VkShaderStageFlagBits)sbit, .module = mod, .pName = "main",
                                                     .pSpecializationInfo = gl ? &P->spec : fs && P->afunc && (s->e->flags & DMSH_VK_F_ALPHA_TEST) ? &P->aspec : NULL};
     }
     uint32_t nvb = 0, nva = 0, nvd = 0;
@@ -1235,6 +1241,8 @@ static VkResult cs_create(vka_shader *cs, const vka_layout *lay, const char *wha
     const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo warp = {
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
     if (cs->mesh_warp) ci.stage.pNext = &warp;
+    // Lichii: cooperative matrices (the HMMA tiles) need every lane of the subgroup, as the GPU emulation's compute pipelines ask (vk_compute_pipeline.cpp)
+    if (cs->e->flags & VKA_F_COOPMAT) ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     const int trace = VKA_ENV("DM_VK_PSO_TIMINGS", 0);
     VkPipelineCreationFeedback feedback = {0};
     VkPipelineCreationFeedbackCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
