@@ -90,7 +90,10 @@ target_include_directories(nvn_direct PRIVATE
     ${BN}/gfx/nvn
     ${BN}/host
 )
-target_compile_definitions(nvn_direct PRIVATE __ANDROID__ _GNU_SOURCE)
+# Upstream's C files only: nvn_direct_log.cpp includes Lichii's headers, where __ANDROID__ makes
+# Boost.Predef include <endian.h>, which Windows does not have.
+target_compile_definitions(nvn_direct PRIVATE $<$<COMPILE_LANGUAGE:C>:__ANDROID__>
+                                              $<$<COMPILE_LANGUAGE:C>:_GNU_SOURCE>)
 # Upstream's code is kept as it is: its warnings are not Lichii's to fix.
 target_compile_options(nvn_direct PRIVATE -w)
 target_compile_definitions(nvn_direct INTERFACE LICHII_NVN_DIRECT)
