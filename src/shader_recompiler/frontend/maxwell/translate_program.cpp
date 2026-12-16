@@ -586,6 +586,9 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     Optimization::SsaRewritePass(program);
 
     Optimization::ConstantPropagationPass(env, program);
+    if (normalized_host_info.support_float16 && Optimization::VectorizeFp16Enabled()) {
+        Optimization::VectorizeFp16Pass(program);
+    }
     if (!normalized_host_info.support_conditional_barrier) {
         Optimization::ConditionalBarrierPass(program,
                                              normalized_host_info.max_compute_shared_memory_size);

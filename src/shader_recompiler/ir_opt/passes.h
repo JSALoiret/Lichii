@@ -36,6 +36,9 @@ void SharedMemoryBoundsPass(IR::Program& program, u32 shared_memory_size);
 void SsaRewritePass(IR::Program& program);
 void PositionPass(Environment& env, IR::Program& program);
 void BlitConstantsPass(Environment& env, IR::Program& program);
+/// Packed fp16 math (HADD2/HMUL2/HFMA2) as f16vec2 operations, LICHII_F16X2=1 (needs float16)
+bool VectorizeFp16Enabled();
+void VectorizeFp16Pass(IR::Program& program);
 void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo& host_info);
 /// How many times this thread has run the texture pass's handle search (for tests).
 [[nodiscard]] u64 TrackCalls();
