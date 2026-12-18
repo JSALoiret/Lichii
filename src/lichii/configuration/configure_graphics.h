@@ -26,6 +26,7 @@ class QPushButton;
 class QEvent;
 class QObject;
 class QComboBox;
+class QCheckBox;
 
 namespace Settings {
 enum class NvdecEmulation : u32;
@@ -71,6 +72,7 @@ private:
     void UpdateVsyncSetting() const;
     void UpdateBackgroundColorButton(QColor color);
     void UpdateAPILayout();
+    void UpdateOcarinaPresetVisibility();
     void UpdateDeviceSelection(int device);
     void UpdateAmdFsr4Visibility();
 
@@ -114,4 +116,11 @@ private:
     QComboBox* aspect_ratio_combobox;
     QComboBox* resolution_combobox{};
     QWidget* amd_fsr4_group{}; ///< The FSR 4 setting and AmdFsr4Panel
+    QWidget* ocarina_xess_group{}; ///< XeSS setting and quality mode (Windows Vulkan only)
+    QCheckBox* ocarina_xess_checkbox{};
+    QComboBox* ocarina_render_input_combobox{};
+    QComboBox* ocarina_upscale_output_combobox{};
+    QComboBox* ocarina_upscaler_combobox{};
+    QWidget* ocarina_ratio_widget{};
+    QWidget* ocarina_preset_widget{};
 };

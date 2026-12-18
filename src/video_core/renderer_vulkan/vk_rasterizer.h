@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <optional>
 #include <source_location>
 #include <string_view>
@@ -416,6 +417,7 @@ private:
     /// Records the uniform and storage buffers of the current draw or dispatch for the frame dump.
     bool FrameDumpBuffers(bool compute, std::span<const u64> shader_hashes);
 
+    Core::Frontend::EmuWindow& emu_window;
     Tegra::GPU& gpu;
     Tegra::MaxwellDeviceMemoryManager& device_memory;
 
@@ -463,8 +465,6 @@ private:
     };
     std::optional<OcarinaCameraRefusal> oot_camera_refusal;
     mutable std::optional<VideoCommon::OcarinaUpscaleBackend> oot_backend;
-    /// The game started at the DLSS Performance render scale (1920x1080).
-    bool oot_performance_scale{};
     struct OcarinaMotionTrace {
         const Tegra::MemoryManager* camera_channel{};
         const Tegra::MemoryManager* depth_channel{};
@@ -480,24 +480,29 @@ private:
         /// Whether an image holds the whole scene: the game samples padded targets through
         /// descriptors of the scene's own size.
         [[nodiscard]] bool SceneSized(u32 width, u32 height) const noexcept {
-            return (width == extent.width || width == image_extent.width) &&
-                   (height == extent.height || height == image_extent.height);
+            return (width == extent.width && height == extent.height) ||
+                   (width == image_extent.width && height == image_extent.height);
         }
     } oot_motion;
     std::unique_ptr<class OcarinaUpscaler> oot_live_dlss;
     bool oot_live_failed{};
+    bool oot_allocation_failed{};
+    VkExtent2D oot_failed_input_extent{};
+    VkExtent2D oot_failed_output_extent{};
+    VkExtent2D oot_failed_fsr_output_extent{};
     const char* oot_fallback_reason{};
     u32 oot_fallback_repeats{};
+    std::atomic<u64> oot_dlss_frame{~u64{0}};
     /// The frame the upscaler may be asked again after a reason it keeps declining, 0 when it is
     /// not parked. Parked frames keep the network bypassed, which costs no upscaler attempt.
     u64 oot_fallback_retry_frame{};
-    std::optional<u64> oot_dlss_frame;
     std::array<f32, 2> oot_jitter_applied{}; ///< in the viewport state now (render pixels)
     std::array<f32, 2> oot_jitter_offset{};  ///< what oot_jitter_frame's scene draws used
     std::optional<u64> oot_jitter_frame;
     u32 oot_jitter_phases{8}; ///< Halton sequence length for the last FSR frame's scale
     std::optional<u64> oot_4k_scene_frame;
     VkImage oot_4k_guest_present{};
+    VkExtent2D oot_temporal_output_extent{};
     std::optional<u64> oot_effects_frame;
     GPUVAddr oot_effects_address{};
     VideoCommon::ImageViewId oot_effects_view{};

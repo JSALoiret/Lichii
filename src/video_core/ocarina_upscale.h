@@ -6,10 +6,35 @@
 #include <string_view>
 
 #include "common/common_types.h"
+#include "common/settings_enums.h"
 
 namespace VideoCommon {
 
-enum class OcarinaUpscaleBackend { Native, Fsr, Dlss };
+enum class OcarinaUpscaleBackend { Native, Fsr, Dlss, Xess };
+
+constexpr bool IsOcarinaXeSSRequested(Settings::OcarinaUpscaler selection,
+                                      bool legacy_xess_enabled,
+                                      std::string_view replacement_override) {
+    if (replacement_override == "native") {
+        return false;
+    }
+    switch (selection) {
+    case Settings::OcarinaUpscaler::Xess:
+        return replacement_override != "fsr" && replacement_override != "dlss";
+    case Settings::OcarinaUpscaler::Legacy:
+        if (replacement_override == "xess") {
+            return true;
+        }
+        if (replacement_override == "fsr" || replacement_override == "dlss") {
+            return false;
+        }
+        return legacy_xess_enabled;
+    case Settings::OcarinaUpscaler::Fsr:
+    case Settings::OcarinaUpscaler::Off:
+        return false;
+    }
+    return false;
+}
 
 /// The game's output passes the temporal upscaler can replace.
 enum class OcarinaUpscalePass {
@@ -55,16 +80,29 @@ constexpr OcarinaUpscalePass FindOcarinaUpscalePass(u64 native_key, u64 shader_h
 /// render_scaled: a DLSS render-scale patch shrank the scene to a size FSR 3.1 takes, so FSR 3.1
 /// reconstructs it when DLSS can't run.
 constexpr OcarinaUpscaleBackend SelectOcarinaUpscaler(bool fsr_enabled, bool dlss_enabled,
-                                                    bool dlss_available, bool render_scaled,
-                                                    std::string_view override) {
+                                                     bool dlss_available, bool render_scaled,
+                                                     std::string_view override,
+                                                     bool xess_enabled = false,
+                                                     bool xess_available = false) {
     if (override == "native") {
         return OcarinaUpscaleBackend::Native;
     }
     if (override == "fsr") {
         return OcarinaUpscaleBackend::Fsr;
     }
-    if ((dlss_enabled || override == "dlss") && dlss_available) {
+    if (override == "xess") {
+        return xess_available ? OcarinaUpscaleBackend::Xess : OcarinaUpscaleBackend::Fsr;
+    }
+    if (override == "dlss") {
+        return dlss_available ? OcarinaUpscaleBackend::Dlss
+                              : (fsr_enabled || render_scaled ? OcarinaUpscaleBackend::Fsr
+                                                              : OcarinaUpscaleBackend::Native);
+    }
+    if (dlss_enabled && dlss_available) {
         return OcarinaUpscaleBackend::Dlss;
+    }
+    if (xess_enabled) {
+        return xess_available ? OcarinaUpscaleBackend::Xess : OcarinaUpscaleBackend::Fsr;
     }
     return fsr_enabled || render_scaled ? OcarinaUpscaleBackend::Fsr
                                         : OcarinaUpscaleBackend::Native;

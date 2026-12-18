@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <optional>
+#include <string_view>
 
 #include "common/logging.h"
 #include "common/settings.h"
@@ -15,14 +17,18 @@
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
 #include "video_core/renderer_vulkan/vk_fsr4_upscaler.h"
+#include "video_core/renderer_vulkan/vk_xess_upscaler.h"
 #include "video_core/host_shaders/ocarina_dlss_color_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_output_comp_spv.h"
+#include "video_core/host_shaders/ocarina_xess_color_comp_spv.h"
+#include "video_core/host_shaders/ocarina_xess_output_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_composite_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_reference_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_bias_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_effects_base_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_effects_comp_spv.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/vulkan_common/xess_runtime.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
 #include "video_core/vulkan_common/streamline.h"
@@ -64,6 +70,16 @@ constexpr std::array PUSH_CONSTANTS{
     VkPushConstantRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CameraMotionParameters)},
 };
 constexpr VkImageSubresourceRange MOTION_RANGE{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+enum class OcarinaOutputColorEncoding : u32 {
+    SquaredRgb = 0,
+    LinearRgb = 1,
+};
+
+struct OcarinaCompositeParameters {
+    u32 enabled;
+    OcarinaOutputColorEncoding output_color_encoding;
+};
 
 struct ActorTransforms {
     std::array<f32, 16> current;
@@ -434,9 +450,11 @@ public:
     }
     void RecordOutput(Scheduler& scheduler, const void* descriptors,
                       const OcarinaUpscaler& upscaler, VkExtent2D extent, u64 frame,
-                      bool reset) {
-        scheduler.Record([this, descriptors, &upscaler, extent, frame, reset](vk::CommandBuffer cmd) {
-            if (upscaler.EvaluationFailed()) {
+                      bool reset, std::shared_ptr<std::atomic<bool>> execution_failed) {
+        scheduler.Record([this, descriptors, &upscaler, extent, frame, reset,
+                          execution_failed = std::move(execution_failed)](vk::CommandBuffer cmd) {
+            if (upscaler.EvaluationFailed() ||
+                (execution_failed && execution_failed->load(std::memory_order_acquire))) {
                 return;
             }
             const VkMemoryBarrier before{
@@ -489,16 +507,21 @@ class OcarinaCompositePass final : public ComputePass {
         return result;
     }();
     static constexpr DescriptorBankInfo bank{.textures = 3, .images = 1, .score = 4};
-    static constexpr std::array push{VkPushConstantRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(u32)}};
+    static constexpr std::array push{
+        VkPushConstantRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(OcarinaCompositeParameters)}};
 
 public:
     OcarinaCompositePass(const Device& device_, Scheduler& scheduler, DescriptorPool& pool)
         : ComputePass(device_, scheduler, pool, bindings, templates, bank, push,
                       OCARINA_DLSS_4K_COMPOSITE_COMP_SPV) {}
 
-    void Record(Scheduler& scheduler, const void* descriptors, VkImage image,
-                const OcarinaUpscaler& upscaler, u64 frame) {
-        scheduler.Record([this, descriptors, image, &upscaler, frame](vk::CommandBuffer cmd) {
+    void Record(Scheduler& scheduler, const void* descriptors, VkImage image, VkExtent2D extent,
+                const OcarinaUpscaler& upscaler, u64 frame,
+                OcarinaOutputColorEncoding output_color_encoding,
+                std::shared_ptr<std::atomic<bool>> execution_failed) {
+        scheduler.Record([this, descriptors, image, extent, &upscaler, frame,
+                          output_color_encoding,
+                          execution_failed = std::move(execution_failed)](vk::CommandBuffer cmd) {
             const auto output = ProbeBarrier(image, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                                              VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                                              VK_IMAGE_LAYOUT_GENERAL);
@@ -515,9 +538,11 @@ public:
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
             cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
-            const u32 enabled = !upscaler.EvaluationFailed();
-            cmd.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, enabled);
-            cmd.Dispatch(3840 / 8, 2160 / 8, 1);
+            const u32 enabled = !upscaler.EvaluationFailed() &&
+                !(execution_failed && execution_failed->load(std::memory_order_acquire));
+            cmd.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                              OcarinaCompositeParameters{enabled, output_color_encoding});
+            cmd.Dispatch((extent.width + 7) / 8, (extent.height + 7) / 8, 1);
             const VkMemoryBarrier complete{
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -530,7 +555,8 @@ public:
                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, complete);
             if (enabled && (!logged || frame % 120 == 0)) {
-                LOG_INFO(Render_Vulkan, "Ocarina temporal presented 3840x2160 frame={}", frame);
+                LOG_INFO(Render_Vulkan, "Ocarina temporal presented {}x{} frame={}",
+                         extent.width, extent.height, frame);
                 logged = true;
             }
         });
@@ -659,11 +685,19 @@ struct OcarinaFrameSlot {
           color_view{CreateOcarinaView(device, *color, LIVE_COLOR_FORMAT)} {}
 
     VkExtent2D extent;
+    u64 frame{};
     u64 tick{};
     vk::Image motion;
     vk::ImageView motion_view;
     vk::Image color;
     vk::ImageView color_view;
+    vk::Image xess_color;
+    vk::ImageView xess_color_view;
+    OcarinaOutputColorEncoding output_color_encoding{OcarinaOutputColorEncoding::SquaredRgb};
+    std::shared_ptr<std::atomic<bool>> xess_execution_failed =
+        std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> xess_execution_succeeded =
+        std::make_shared<std::atomic<bool>>(false);
     std::unique_ptr<ActorOverlay> overlay;
 };
 
@@ -703,9 +737,10 @@ struct OcarinaUpscaler::Impl {
          ComputePassDescriptorQueue& queue_, MemoryAllocator& allocator_, StagingBufferPool& staging,
          VideoCommon::OcarinaUpscaleBackend backend)
         : device{device_}, scheduler{scheduler_}, queue{queue_}, allocator{allocator_}, pool{pool_},
+                    backend{backend},
           motion_pass{device, scheduler, pool_},
-          color_pass{device, scheduler, pool_},
-          output_pass{device, scheduler, pool_, OCARINA_DLSS_OUTPUT_COMP_SPV} {
+                    color_pass{device, scheduler, pool_},
+                    output_pass{device, scheduler, pool_, OCARINA_DLSS_OUTPUT_COMP_SPV} {
 #ifdef EGLANTINE_STREAMLINE
         if (backend == VideoCommon::OcarinaUpscaleBackend::Dlss) {
             dlss = std::make_unique<StreamlineDlssUpscaler>(device, scheduler, allocator);
@@ -714,7 +749,8 @@ struct OcarinaUpscaler::Impl {
 #endif
         // FSR 4 when it's turned on and AMD's runtime offers it; FSR 3.1 stays the fallback (it
         // takes over if FSR 4 fails to create or dispatch).
-        if (Fsr4Upscaler::IsWanted(device)) {
+        if (backend == VideoCommon::OcarinaUpscaleBackend::Fsr &&
+            Fsr4Upscaler::IsWanted(device)) {
             try {
                 fsr4 = std::make_unique<Fsr4Upscaler>(device, scheduler, allocator);
             } catch (const vk::Exception& error) {
@@ -727,6 +763,22 @@ struct OcarinaUpscaler::Impl {
         }
         fsr = std::make_unique<Fsr3Upscaler>(device, scheduler, allocator, staging, pool_, queue,
                                            Fsr3Upscaler::Profile::OcarinaLdr);
+        if (backend == VideoCommon::OcarinaUpscaleBackend::Xess) {
+            try {
+                auto new_xess = std::make_unique<XessUpscaler>(
+                    device, scheduler, allocator, Settings::values.xess_quality.GetValue());
+                auto new_color_pass = std::make_unique<OcarinaColorPass>(
+                    device, scheduler, pool_, OCARINA_XESS_COLOR_COMP_SPV);
+                auto new_output_pass = std::make_unique<OcarinaColorPass>(
+                    device, scheduler, pool_, OCARINA_XESS_OUTPUT_COMP_SPV);
+                xess = std::move(new_xess);
+                xess_color_pass = std::move(new_color_pass);
+                xess_output_pass = std::move(new_output_pass);
+            } catch (const vk::Exception& error) {
+                LOG_WARNING(Render_Vulkan, "Ocarina XeSS unavailable ({}); using FSR 3.1",
+                            error.what());
+            }
+        }
     }
 
     const Device& device;
@@ -734,15 +786,19 @@ struct OcarinaUpscaler::Impl {
     ComputePassDescriptorQueue& queue;
     MemoryAllocator& allocator;
     DescriptorPool& pool;
+    VideoCommon::OcarinaUpscaleBackend backend;
 #ifdef EGLANTINE_STREAMLINE
     std::unique_ptr<StreamlineDlssUpscaler> dlss;
 #endif
+    std::unique_ptr<XessUpscaler> xess;
     std::unique_ptr<Fsr3Upscaler> fsr;
     std::unique_ptr<Fsr4Upscaler> fsr4;
     /// The last recorded frame's output is FSR 4's. Kept per frame: a dispatch failure found on
     /// the worker thread must not switch that frame's writeback and 4K composite to FSR 3.1,
     /// which didn't evaluate it.
     bool output_fsr4{};
+    bool output_xess{};
+    bool fsr_history_reset_pending{};
     std::optional<std::chrono::steady_clock::time_point> last_evaluation;
 
     bool UsesFsr4() const {
@@ -756,6 +812,24 @@ struct OcarinaUpscaler::Impl {
         return !fsr;
 #endif
     }
+
+    void CleanupFailedXeSS() {
+        if (!xess || !xess->Failed()) {
+            return;
+        }
+        xess.reset();
+        xess_color_pass.reset();
+        xess_output_pass.reset();
+        for (auto& slot : slots) {
+            if (slot) {
+                slot->xess_color_view = {};
+                slot->xess_color = {};
+            }
+        }
+        output_xess = false;
+        fsr_history_reset_pending = true;
+    }
+
     VkSampler PointSampler() const {
 #ifdef EGLANTINE_STREAMLINE
         if (dlss) return dlss->PointSampler();
@@ -766,12 +840,15 @@ struct OcarinaUpscaler::Impl {
 #ifdef EGLANTINE_STREAMLINE
         if (dlss) return dlss->OutputView();
 #endif
+        if (output_xess && xess) return xess->OutputView();
         if (output_fsr4) return fsr4->OutputView();
         return fsr->OutputView();
     }
     CameraMotionPass motion_pass;
     OcarinaColorPass color_pass;
     OcarinaColorPass output_pass;
+    std::unique_ptr<OcarinaColorPass> xess_color_pass;
+    std::unique_ptr<OcarinaColorPass> xess_output_pass;
     std::unique_ptr<ActorOverlayShared> actor_shared;
     std::array<std::unique_ptr<OcarinaFrameSlot>, 4> slots;
     std::optional<u64> last_frame;
@@ -780,6 +857,10 @@ struct OcarinaUpscaler::Impl {
     vk::ImageView native_scene_view;
     vk::Image composite;
     vk::ImageView composite_view;
+    VkExtent2D composite_extent{};
+    VkExtent2D composite_selected_extent{};
+    VkExtent2D composite_failed_extent{};
+    VkExtent2D composite_unsupported_extent{};
     std::unique_ptr<OcarinaColorPass> reference_pass;
     std::unique_ptr<OcarinaCompositePass> composite_pass;
     vk::Sampler linear_sampler;
@@ -817,6 +898,76 @@ bool OcarinaUpscaler::EvaluationFailed() const {
     return impl->Failed();
 }
 
+bool OcarinaUpscaler::EvaluationFailedThisFrame() const {
+    const auto flag = EvaluationFailureFlag();
+    return flag && flag->load(std::memory_order_acquire);
+}
+
+bool OcarinaUpscaler::EvaluationSucceededThisFrame() const {
+    if (!impl->output_xess || !impl->last_frame) {
+        return false;
+    }
+    for (const auto& slot : impl->slots) {
+        if (slot && slot->frame == *impl->last_frame && slot->xess_execution_succeeded) {
+            return slot->xess_execution_succeeded->load(std::memory_order_acquire);
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<std::atomic<bool>> OcarinaUpscaler::EvaluationFailureFlag() const {
+    if (!impl->last_frame) {
+        return {};
+    }
+    for (const auto& slot : impl->slots) {
+        if (slot && slot->frame == *impl->last_frame && slot->xess_execution_failed) {
+            return slot->xess_execution_failed;
+        }
+    }
+    return {};
+}
+
+VkExtent2D OcarinaUpscaler::XessOutputExtent() const {
+    return impl->xess ? impl->xess->OutputExtent() : VkExtent2D{};
+}
+
+bool OcarinaUpscaler::UsedXeSS() const {
+    return impl->output_xess;
+}
+
+bool OcarinaUpscaler::UsedFsr4() const {
+    return impl->output_fsr4;
+}
+
+VideoCommon::OcarinaUpscaleBackend OcarinaUpscaler::UsedBackend() const {
+    if (impl->output_xess) {
+        return VideoCommon::OcarinaUpscaleBackend::Xess;
+    }
+#ifdef EGLANTINE_STREAMLINE
+    if (impl->dlss) {
+        return VideoCommon::OcarinaUpscaleBackend::Dlss;
+    }
+#endif
+    return impl->fsr ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                     : VideoCommon::OcarinaUpscaleBackend::Native;
+}
+
+bool OcarinaUpscaler::XeSSFailed() const {
+    return impl->xess && impl->xess->Failed();
+}
+
+bool OcarinaUpscaler::XeSSPending() const {
+    return impl->xess && impl->xess->InitializationPending();
+}
+
+void OcarinaUpscaler::CleanupFailedXeSS() {
+    impl->CleanupFailedXeSS();
+}
+
+bool OcarinaUpscaler::RejectsInput(VkExtent2D input_size, VkExtent2D output_size) const {
+    return impl->xess && impl->xess->RejectsInput(input_size, output_size);
+}
+
 void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
     auto& state = *impl;
     constexpr VkExtent2D extent{2560, 1440};
@@ -836,30 +987,145 @@ void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
     state.scheduler.InvalidateState();
 }
 
-void OcarinaUpscaler::Composite4k(VkImageView native_composite, u64 frame) {
+bool OcarinaUpscaler::CompositeOutput(VkImageView native_composite, VkExtent2D output_extent,
+                                      u64 frame) {
     auto& state = *impl;
     if (state.composited_frame == frame) {
-        return;
+        return true;
+    }
+    if (output_extent.width == 0 || output_extent.height == 0) {
+        throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
+    }
+    const bool allocation_failure_matches =
+        state.composite_failed_extent.width == output_extent.width &&
+        state.composite_failed_extent.height == output_extent.height;
+    if (!allocation_failure_matches) {
+        state.composite_failed_extent = {};
+    }
+    if ((state.composite_unsupported_extent.width == output_extent.width &&
+         state.composite_unsupported_extent.height == output_extent.height) ||
+        allocation_failure_matches) {
+        return false;
     }
     if (!state.composite_pass) {
+        try {
+            state.composite_pass = std::make_unique<OcarinaCompositePass>(
+                state.device, state.scheduler, state.pool);
+        } catch (const vk::Exception& error) {
+            const VkResult result = error.GetResult();
+            if (result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+                result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                throw;
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal composite pass allocation failed: {}; "
+                        "using native presentation",
+                        error.what());
+            return false;
+        }
+    }
+    if (!state.composite || state.composite_extent.width != output_extent.width ||
+        state.composite_extent.height != output_extent.height) {
+        if (state.composite) {
+            state.scheduler.Finish();
+            state.composite_view = {};
+            state.composite = {};
+        }
+        state.composite_extent = {};
         constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
-        state.composite = CreateOcarinaImage(state.allocator, {3840, 2160}, format,
-                                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        state.composite_view = CreateOcarinaView(state.device, *state.composite, format);
-        state.composite_pass = std::make_unique<OcarinaCompositePass>(
-            state.device, state.scheduler, state.pool);
+        constexpr VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VkImageFormatProperties image_properties{};
+        const VkResult format_result = state.device.GetPhysical().GetImageFormatProperties(
+            format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, image_properties);
+        const bool extent_exceeds_limits =
+            format_result == VK_SUCCESS &&
+            (output_extent.width > image_properties.maxExtent.width ||
+             output_extent.height > image_properties.maxExtent.height);
+        if (format_result == VK_ERROR_FORMAT_NOT_SUPPORTED || extent_exceeds_limits) {
+            state.composite_unsupported_extent = output_extent;
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal composite extent {}x{} is unsupported for its format "
+                        "and usage; using native presentation",
+                        output_extent.width, output_extent.height);
+            return false;
+        }
+        if (format_result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            format_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal composite format query failed for {}x{} with {}; "
+                        "using native presentation and retrying",
+                        output_extent.width, output_extent.height,
+                        static_cast<s32>(format_result));
+            return false;
+        }
+        if (format_result != VK_SUCCESS) {
+            throw vk::Exception(format_result);
+        }
+        try {
+            auto composite = CreateOcarinaImage(state.allocator, output_extent, format, usage);
+            auto composite_view = CreateOcarinaView(state.device, *composite, format);
+            state.composite = std::move(composite);
+            state.composite_view = std::move(composite_view);
+            state.composite_extent = output_extent;
+            state.composite_failed_extent = {};
+        } catch (const vk::Exception& error) {
+            const VkResult result = error.GetResult();
+            if (result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+                result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                throw;
+            }
+            state.composite_failed_extent = output_extent;
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal composite allocation failed for {}x{}: {}; "
+                        "using native presentation",
+                        output_extent.width, output_extent.height, error.what());
+            return false;
+        }
+    }
+    VkSampler sampler{};
+    try {
+        sampler = state.LinearSampler();
+    } catch (const vk::Exception& error) {
+        const VkResult result = error.GetResult();
+        if (result != VK_ERROR_OUT_OF_HOST_MEMORY && result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            throw;
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "Ocarina temporal sampler allocation failed; using native presentation: {}",
+                    error.what());
+        return false;
     }
     state.scheduler.RequestOutsideRenderPassOperationContext();
     state.queue.Acquire(state.scheduler, 4);
-    const auto sampler = state.LinearSampler();
     state.queue.AddSampledImage(state.OutputView(), sampler);
     state.queue.AddSampledImage(*state.native_scene_view, sampler);
     state.queue.AddSampledImage(native_composite, sampler);
     state.queue.AddImage(*state.composite_view);
+    const auto frame_slot = std::ranges::find_if(state.slots, [frame](const auto& entry) {
+        return entry && entry->frame == frame;
+    });
+    const auto output_color_encoding = frame_slot == state.slots.end()
+        ? OcarinaOutputColorEncoding::SquaredRgb
+        : (*frame_slot)->output_color_encoding;
+    const auto execution_failed = frame_slot == state.slots.end()
+        ? std::shared_ptr<std::atomic<bool>>{}
+        : (*frame_slot)->xess_execution_failed;
     state.composite_pass->Record(state.scheduler, state.queue.UpdateData(), *state.composite,
-                                 *this, frame);
+                                 output_extent, *this, frame, output_color_encoding,
+                                 execution_failed);
     state.scheduler.InvalidateState();
     state.composited_frame = frame;
+    return true;
+}
+
+void OcarinaUpscaler::TrackCompositeOutputExtent(VkExtent2D output_extent) {
+    auto& state = *impl;
+    if (state.composite_selected_extent.width != output_extent.width ||
+        state.composite_selected_extent.height != output_extent.height) {
+        state.composite_selected_extent = output_extent;
+        state.composite_failed_extent = {};
+    }
 }
 
 void OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame) {
@@ -918,7 +1184,8 @@ VkImageView OcarinaUpscaler::CompositedView() const {
 }
 
 bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
-                            VkExtent2D output_extent, VkExtent2D target_extent,
+                            VkExtent2D output_extent, VkExtent2D fsr_output_extent,
+                            bool xess_eligible, VkExtent2D target_extent,
                             const Matrix& current, const Matrix& previous,
                             const OcarinaActorMesh& mesh, VkImage depth_image, u64 frame,
                             std::array<f32, 2> jitter, [[maybe_unused]] VkExtent2D depth_extent) {
@@ -951,6 +1218,9 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         *slot = std::make_unique<OcarinaFrameSlot>(state.device, state.allocator, extent);
     }
     auto& resources = **slot;
+    resources.frame = frame;
+    resources.xess_execution_failed = std::make_shared<std::atomic<bool>>(false);
+    resources.xess_execution_succeeded = std::make_shared<std::atomic<bool>>(false);
     const VkSampler sampler = state.PointSampler();
     const ActorTransforms actor_transforms{
         current, history_camera, mesh.current_origin, mesh.previous_origin,
@@ -982,6 +1252,34 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     state.queue.AddSampledImage(color, sampler);
     state.queue.AddImage(*resources.color_view);
     state.color_pass.Record(state.scheduler, state.queue.UpdateData(), *resources.color, extent);
+    bool xess_color_ready = false;
+    if (xess_eligible && state.xess_color_pass && state.xess && !state.xess->Failed() &&
+        !state.xess->RejectsInput(extent, output_extent)) {
+        try {
+            if (!resources.xess_color || !resources.xess_color_view) {
+                resources.xess_color_view = {};
+                resources.xess_color = {};
+                resources.xess_color = CreateOcarinaImage(
+                    state.allocator, extent, LIVE_COLOR_FORMAT,
+                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                resources.xess_color_view = CreateOcarinaView(state.device, *resources.xess_color,
+                                                              LIVE_COLOR_FORMAT);
+            }
+            xess_color_ready = resources.xess_color && resources.xess_color_view;
+        } catch (const vk::Exception& error) {
+            resources.xess_color_view = {};
+            resources.xess_color = {};
+            LOG_WARNING(Render_Vulkan, "Ocarina XeSS color image unavailable: {}; using FSR",
+                        error.what());
+        }
+        if (xess_color_ready) {
+            state.queue.Acquire(state.scheduler, 2);
+            state.queue.AddSampledImage(*resources.color_view, sampler);
+            state.queue.AddImage(*resources.xess_color_view);
+            state.xess_color_pass->Record(state.scheduler, state.queue.UpdateData(),
+                                          *resources.xess_color, extent);
+        }
+    }
 
     VkImageView bias_view{};
     VkImage bias_image{};
@@ -1023,8 +1321,28 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         return false;
     }
 #endif
+    bool used_xess = false;
+    if (state.backend == VideoCommon::OcarinaUpscaleBackend::Xess && xess_eligible &&
+        xess_color_ready && state.xess &&
+        !state.xess->Failed()) {
+        used_xess = state.xess->Upscale({
+            .color_image = *resources.xess_color,
+            .color_view = *resources.xess_color_view,
+            .depth_image = depth_image,
+            .depth_view = depth,
+            .motion_image = *resources.motion,
+            .motion_view = *resources.motion_view,
+            .render_size = extent,
+            .depth_size = depth_extent,
+            .output_size = output_extent,
+            .jitter = jitter,
+            .reset = reset || !state.output_xess,
+            .execution_failed = resources.xess_execution_failed,
+            .execution_succeeded = resources.xess_execution_succeeded,
+        });
+    }
     bool used_fsr4 = false;
-    if (state.UsesFsr4()) {
+    if (state.backend == VideoCommon::OcarinaUpscaleBackend::Fsr && state.UsesFsr4()) {
         const auto now = std::chrono::steady_clock::now();
         const f32 elapsed = state.last_evaluation
             ? std::chrono::duration<f32, std::milli>(now - *state.last_evaluation).count() : 16.67f;
@@ -1038,7 +1356,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             .reactive = bias_image ? std::optional{Fsr4Upscaler::Image{
                 bias_image, BIAS_FORMAT, COLOR_RANGE, VK_IMAGE_ASPECT_COLOR_BIT}} : std::nullopt,
             .render_size = extent,
-            .upscale_size = output_extent,
+            .upscale_size = fsr_output_extent,
             .frame_time_ms = elapsed,
             .reset = reset || elapsed > VideoCommon::OcarinaHistoryStallMs,
             .sharpen = sharpness > 0.0f,
@@ -1053,27 +1371,29 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
                 LOG_INFO(Render_Vulkan,
                          "Ocarina FSR 4 evaluated frame={} {}x{} -> {}x{} reset={} effects={} "
                          "jitter=({:.3f},{:.3f})",
-                         frame, extent.width, extent.height, output_extent.width,
-                         output_extent.height, reset || elapsed > VideoCommon::OcarinaHistoryStallMs,
+                         frame, extent.width, extent.height, fsr_output_extent.width,
+                         fsr_output_extent.height, reset || elapsed > VideoCommon::OcarinaHistoryStallMs,
                          bias_image != VK_NULL_HANDLE, jitter[0], jitter[1]);
             }
         }
     }
-    if (state.fsr && !used_fsr4) {
+    if (state.fsr && !used_fsr4 && !used_xess) {
         const auto now = std::chrono::steady_clock::now();
         const f32 elapsed = state.last_evaluation
             ? std::chrono::duration<f32, std::milli>(now - *state.last_evaluation).count() : 16.67f;
         const f32 sharpness = FSR::RcasSharpnessFromStops(
             static_cast<f32>(Settings::values.fsr_sharpening_slider.GetValue()) / 100.0f);
-        // Taking over from FSR 4: FSR 3.1 has no history of the frames FSR 4 drew.
+        // Taking over from FSR 4 or XeSS: FSR 3.1 has no history of those frames.
         const bool fsr_reset =
-            reset || elapsed > VideoCommon::OcarinaHistoryStallMs || state.output_fsr4;
+            reset || elapsed > VideoCommon::OcarinaHistoryStallMs || state.output_fsr4 ||
+            state.output_xess ||
+            state.fsr_history_reset_pending;
         state.fsr->Upscale({
             .color = *resources.color_view,
             .depth = depth,
             .motion_vectors = *resources.motion_view,
             .render_size = extent,
-            .upscale_size = output_extent,
+            .upscale_size = fsr_output_extent,
             .jitter = jitter,
             .motion_vector_scale = {1.0f, 1.0f},
             .frame_time_ms = elapsed,
@@ -1084,17 +1404,22 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             .transparency_mask = bias_view,
             .vertical_fov = 2.0f * std::atan(1.0f / projection_y),
         });
+        state.fsr_history_reset_pending = false;
         state.last_evaluation = now;
         static const bool trace = std::getenv("EDEN_NX2_DLSS_CONTRACT_TRACE") != nullptr;
         if (trace || frame % 120 == 0 || fsr_reset) {
             LOG_INFO(Render_Vulkan,
                      "Ocarina FSR 3.1 evaluated frame={} {}x{} -> {}x{} reset={} effects={} "
                      "jitter=({:.3f},{:.3f})",
-                     frame, extent.width, extent.height, output_extent.width, output_extent.height,
+                     frame, extent.width, extent.height, fsr_output_extent.width,
+                     fsr_output_extent.height,
                      fsr_reset, bias_view != VK_NULL_HANDLE, jitter[0], jitter[1]);
         }
     }
     state.output_fsr4 = used_fsr4;
+    state.output_xess = used_xess;
+    resources.output_color_encoding = used_xess ? OcarinaOutputColorEncoding::LinearRgb
+                                                 : OcarinaOutputColorEncoding::SquaredRgb;
     // A resize can submit the inputs before recording evaluation, so keep the later tick.
     resources.tick = state.scheduler.CurrentTick();
     if (target) {
@@ -1104,8 +1429,9 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         const auto output_sampler = same_size ? sampler : state.LinearSampler();
         state.queue.AddSampledImage(state.OutputView(), output_sampler);
         state.queue.AddImage(target);
-        state.output_pass.RecordOutput(state.scheduler, state.queue.UpdateData(), *this,
-                                        target_extent, frame, reset);
+        auto& output_pass = used_xess ? *state.xess_output_pass : state.output_pass;
+        output_pass.RecordOutput(state.scheduler, state.queue.UpdateData(), *this, target_extent,
+                                 frame, reset, resources.xess_execution_failed);
     }
     state.scheduler.InvalidateState();
     state.last_frame = frame;
@@ -1114,16 +1440,46 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
 }
 VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device) {
     const char* value = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+    if (value && std::string_view(value) == "native") {
+        return VideoCommon::OcarinaUpscaleBackend::Native;
+    }
+    if (value && std::string_view(value) == "fsr") {
+        return Fsr3Upscaler::IsSupported(device) ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                                                 : VideoCommon::OcarinaUpscaleBackend::Native;
+    }
+    switch (Settings::values.ocarina_upscaler.GetValue()) {
+    case Settings::OcarinaUpscaler::Off:
+        return VideoCommon::OcarinaUpscaleBackend::Native;
+    case Settings::OcarinaUpscaler::Xess:
+        if (XessUpscaler::IsSupported(device) && Fsr3Upscaler::IsSupported(device)) {
+            return VideoCommon::OcarinaUpscaleBackend::Xess;
+        }
+        return Fsr3Upscaler::IsSupported(device)
+                   ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                   : VideoCommon::OcarinaUpscaleBackend::Native;
+    case Settings::OcarinaUpscaler::Fsr:
+        return Fsr3Upscaler::IsSupported(device)
+                   ? VideoCommon::OcarinaUpscaleBackend::Fsr
+                   : VideoCommon::OcarinaUpscaleBackend::Native;
+    case Settings::OcarinaUpscaler::Legacy:
+    default:
+        break;
+    }
     bool dlss_available = false;
 #ifdef EGLANTINE_STREAMLINE
     dlss_available = Streamline::IsDlssAvailable();
 #endif
     // Balanced's scene is padded, which only DLSS takes.
     const auto scale = Settings::AppliedOcarinaRenderScale();
-    const bool render_scaled = scale && *scale != Settings::NvidiaDlssQuality::Balanced;
+    const bool render_scaled =
+        scale && *scale != Settings::OcarinaRenderScale::Scale100 &&
+        *scale != Settings::OcarinaRenderScale::Scale87;
+    const bool xess_available = XessUpscaler::IsSupported(device) &&
+                                Fsr3Upscaler::IsSupported(device);
     const auto backend = VideoCommon::SelectOcarinaUpscaler(
         Settings::values.ocarina_fsr.GetValue(), Settings::values.nvidia_dlss.GetValue(),
-        dlss_available, render_scaled, value ? value : "");
+        dlss_available, render_scaled, value ? value : "",
+        XeSS::IsRequested(), xess_available);
     if (backend == VideoCommon::OcarinaUpscaleBackend::Fsr && !Fsr3Upscaler::IsSupported(device)) {
         return VideoCommon::OcarinaUpscaleBackend::Native;
     }

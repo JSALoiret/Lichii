@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <deque>
+#include <string>
 #include <vector>
 
 #include "common/common_types.h"
@@ -29,10 +31,11 @@ namespace Vulkan {
     bool enable_validation = false);
 
 /// The instance extensions CreateInstance enables for a window type, chosen from the driver's
-/// list. An optional one the driver lacks is left out without an error. With Streamline, the
-/// names it adds point into a static list the next call rewrites. Exposed for tests.
+/// list. Optional runtime extension names are stored in extension_names, whose lifetime must cover
+/// the returned pointers. Exposed for tests.
 [[nodiscard]] std::vector<const char*> RequiredExtensions(
     std::vector<VkExtensionProperties> const& properties,
-    Core::Frontend::WindowSystemType window_type, bool enable_validation);
+    Core::Frontend::WindowSystemType window_type, bool enable_validation,
+    std::deque<std::string>& extension_names);
 
 } // namespace Vulkan

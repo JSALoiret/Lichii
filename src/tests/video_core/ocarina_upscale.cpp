@@ -27,6 +27,27 @@ TEST_CASE("OoT temporal backend selection is opt-in and vendor neutral", "[video
     CHECK(SelectOcarinaUpscaler(false, true, false, true, "") == Fsr);
     CHECK(SelectOcarinaUpscaler(false, true, true, true, "") == Dlss);
     CHECK(SelectOcarinaUpscaler(false, true, false, true, "native") == Native);
+    CHECK(SelectOcarinaUpscaler(false, false, false, false, "", true, true) == Xess);
+    CHECK(SelectOcarinaUpscaler(true, true, true, false, "", true, true) == Dlss);
+    CHECK(SelectOcarinaUpscaler(false, false, false, false, "xess", false, true) == Xess);
+    CHECK(SelectOcarinaUpscaler(false, false, false, false, "xess") == Fsr);
+    CHECK(SelectOcarinaUpscaler(false, false, false, false, "", true, false) == Fsr);
+    CHECK(SelectOcarinaUpscaler(false, true, false, false, "dlss", true, true) == Native);
+}
+
+TEST_CASE("OoT XeSS runtime request follows backend selection and override", "[video_core][ocarina]") {
+    using Setting = Settings::OcarinaUpscaler;
+    using VideoCommon::IsOcarinaXeSSRequested;
+    CHECK(IsOcarinaXeSSRequested(Setting::Legacy, false, "xess"));
+    CHECK(IsOcarinaXeSSRequested(Setting::Legacy, true, ""));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Legacy, true, "native"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Legacy, true, "fsr"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Legacy, true, "dlss"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "dlss"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "fsr"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Xess, false, "native"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Fsr, true, "xess"));
+    CHECK_FALSE(IsOcarinaXeSSRequested(Setting::Off, true, "xess"));
 }
 
 TEST_CASE("OoT FSR texture LOD bias follows the upscaler, the console mode and failure",
@@ -36,6 +57,7 @@ TEST_CASE("OoT FSR texture LOD bias follows the upscaler, the console mode and f
     using VideoCommon::OcarinaFsrLodBias;
     CHECK(OcarinaFsrLodBias(Fsr) == -1.58f);
     CHECK(OcarinaFsrLodBias(Dlss) == 0.0f);
+    CHECK(OcarinaFsrLodBias(Xess) == 0.0f);
     CHECK(OcarinaFsrLodBias(Native) == 0.0f);
     CHECK(KeepOcarinaFsrLodBias(true, false, false));
     CHECK_FALSE(KeepOcarinaFsrLodBias(false, false, false));
