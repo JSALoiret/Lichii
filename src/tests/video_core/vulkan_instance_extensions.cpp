@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,10 +53,11 @@ TEST_CASE("Optional instance extensions a driver lacks are left out without an e
         filter.ParseFilterString(Settings::values.log_filter.GetValue());
         Common::Log::SetGlobalFilter(filter);
     };
-    // One call per result: with Streamline, a call rewrites the names the previous result holds.
+    // Keep optional runtime extension-name storage alive for each result.
     {
+        std::deque<std::string> extension_names;
         const auto none = Vulkan::RequiredExtensions(
-            Listed({}), Core::Frontend::WindowSystemType::Headless, true);
+            Listed({}), Core::Frontend::WindowSystemType::Headless, true, extension_names);
         CHECK(none.empty());
     }
     for (const auto& line : Common::Log::ReadRing(0)) {
@@ -63,11 +65,12 @@ TEST_CASE("Optional instance extensions a driver lacks are left out without an e
         CHECK(line.text.find("Required instance extension") == std::string::npos);
     }
     {
+        std::deque<std::string> extension_names;
         const auto all = Vulkan::RequiredExtensions(
             Listed({VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME,
                     VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
                     VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME}),
-            Core::Frontend::WindowSystemType::Headless, true);
+            Core::Frontend::WindowSystemType::Headless, true, extension_names);
         CHECK(Has(all, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME));
         CHECK(Has(all, VK_KHR_SURFACE_EXTENSION_NAME));
         CHECK(Has(all, VK_EXT_DEBUG_UTILS_EXTENSION_NAME));

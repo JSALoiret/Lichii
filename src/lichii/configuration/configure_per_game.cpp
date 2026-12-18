@@ -909,7 +909,16 @@ void ConfigurePerGame::BuildSettings() {
                       row("hyrule_dynamic_fps", tr("Dynamic FPS"), tr("Experimental"))}},
         TitleSection{0x0400486024DEC000ULL,
                      tr("The Legend of Zelda: Ocarina of Time"),
-                     {row("ocarina_fsr", tr("AMD FSR 3.1 upscaling")),
+                     {row("ocarina_xess", tr("Intel XeSS upscaling")),
+                      row(">xess_quality", tr("XeSS quality")),
+                      row("ocarina_fsr", tr("AMD FSR 3.1 upscaling")),
+                      row("ocarina_render_scale", tr("Render scale")),
+                      row("ocarina_render_input", tr("Render input")),
+                      row("ocarina_upscale_output", tr("Upscale output")),
+                      row("ocarina_upscaler", tr("Upscaler")),
+                      row(">ocarina_custom_input_width", tr("Custom render input width")),
+                      row(">ocarina_custom_output_width", tr("Custom upscale output width")),
+                      row(">ocarina_custom_output_height", tr("Custom upscale output height")),
                       row("oot_anti_aliasing", tr("Anti-aliasing"))}},
     };
     QList<AdvancedSection> graphics_sections{

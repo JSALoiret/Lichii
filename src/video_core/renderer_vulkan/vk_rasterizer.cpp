@@ -38,6 +38,7 @@
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "core/frontend/emu_window.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/inline_write_pieces.h"
@@ -668,7 +669,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                                    Tegra::MaxwellDeviceMemoryManager& device_memory_,
                                    const Device& device_, MemoryAllocator& memory_allocator_,
                                    StateTracker& state_tracker_, Scheduler& scheduler_)
-    : gpu{gpu_}, device_memory{device_memory_}, device{device_},
+    : emu_window{emu_window_}, gpu{gpu_}, device_memory{device_memory_}, device{device_},
       memory_allocator{memory_allocator_}, state_tracker{state_tracker_}, scheduler{scheduler_},
       staging_pool(device, memory_allocator, scheduler, nullptr,
                    scheduler.BufferArenaEnabled() ? 2 : 1),
@@ -731,8 +732,6 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
         VideoCommon::GpuSplit::RenderThreadOn(), scheduler.BufferArenaEnabled(),
         Scheduler::DeviceSupportsRenderFollower(device));
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
-    oot_performance_scale =
-        Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
     any_draw_debug_active = std::getenv("EDEN_NX2_WINDOW_TRACE") != nullptr ||
                             std::getenv("EDEN_NX2_CB24_TRACE") != nullptr ||
                             std::getenv("EDEN_NX2_TRACE_VS") != nullptr ||
@@ -1802,14 +1801,15 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
     // move on their own, so FSR must not take them from its history. DLSS doesn't use the mask.
     constexpr u64 fog_fragment = 0x3ddfb1d7a854c849ULL;
     if (hashes[5] == fog_fragment && oot_live_dlss && OcarinaTemporalEnabled() &&
-        oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr &&
+        (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
         oot_camera_sample_frame == render_trace_frame && !frame_dump.Capturing()) {
         const auto scene_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
         if (scene_id) {
             const auto& scene = texture_cache.GetImageView(scene_id);
             if (scene.format == VideoCore::Surface::PixelFormat::B10G11R11_FLOAT &&
-                scene.size.width == oot_motion.extent.width &&
-                scene.size.height == oot_motion.extent.height && !scene.IsRescaled() &&
+                oot_motion.SceneSized(scene.size.width, scene.size.height) &&
+                !scene.IsRescaled() &&
                 scene.range == VideoCommon::SubresourceRange{}) {
                 oot_effects_view = scene_id;
                 oot_effects_generation = texture_cache.ImageViewGeneration(scene_id);
@@ -1823,6 +1823,9 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
 }
 
 void RasterizerVulkan::MarkOcarinaEffectsIfAlive() {
+    if (!oot_live_dlss) {
+        return;
+    }
     if (const auto* scene =
             texture_cache.GetImageViewIfCurrent(oot_effects_view, oot_effects_generation)) {
         oot_live_dlss->MarkEffects(scene->Handle(Shader::TextureType::Color2D), render_trace_frame);
@@ -2875,8 +2878,10 @@ VideoCommon::OotNetwork::BypassState* RasterizerVulkan::OotNetworkBypass() {
     // upscaler is parked between declines, because that dispatch is how it is tried again.
     const bool temporal = OcarinaTemporalEnabled();
     const bool failed = oot_live_dlss && oot_live_dlss->EvaluationFailed();
+    const u64 upscale_frame = oot_dlss_frame.load(std::memory_order_acquire);
+    const u64 last_upscale_frame = upscale_frame == ~u64{0} ? 0 : upscale_frame;
     const bool upscaling = VideoCommon::OotNetwork::UpscaleRanRecently(
-        temporal, oot_live_dlss != nullptr, failed, oot_dlss_frame.value_or(0), render_trace_frame);
+        temporal, oot_live_dlss != nullptr, failed, last_upscale_frame, render_trace_frame);
     if (upscaling) {
         static bool logged = false;
         if (!std::exchange(logged, true)) {
@@ -3935,8 +3940,10 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     const bool direct = !dispatch.indirect && !dispatch.list_slot;
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
     // marked.
-    const bool marking_effects =
-        direct && oot_effects_frame == render_trace_frame && OcarinaTemporalEnabled();
+    const bool marking_effects = direct && oot_effects_frame == render_trace_frame &&
+        OcarinaTemporalEnabled() &&
+        (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess);
     const bool defer_bind = marking_effects || !dispatch.written_storage_buffers.empty();
     ComputePipeline::BindCommand deferred_bind;
     bool configured;
@@ -4081,17 +4088,22 @@ void RasterizerVulkan::DispatchCompute() {
     };
     const auto indirect_address = kepler_compute->GetIndirectComputeAddress();
     const auto list_slot = kepler_compute->GetIndirectListSlot();
-    const bool can_replace =
-        OcarinaTemporalEnabled() &&
-        VideoCommon::FindOcarinaUpscalePass(native_key, pipeline->ShaderHash()) !=
-            VideoCommon::OcarinaUpscalePass::None &&
-        pipeline->CanReplaceOcarinaUpscale() && !indirect_address && !list_slot &&
-        !frame_dump.Capturing();
+    const auto oot_pass = VideoCommon::FindOcarinaUpscalePass(native_key, pipeline->ShaderHash());
+    // The full-size 1080p pass is replaced by FSR/XeSS (native AA); DLAA through it is untested.
+    const bool can_replace = OcarinaTemporalEnabled() &&
+                             oot_pass != VideoCommon::OcarinaUpscalePass::None &&
+                             pipeline->CanReplaceOcarinaUpscale() &&
+                             (oot_pass != VideoCommon::OcarinaUpscalePass::OneToOne ||
+                              oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+                              oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
+                             !indirect_address && !list_slot && !frame_dump.Capturing();
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
     // marked. The indirect path records its bind at once.
     const bool marking_effects = oot_effects_frame == render_trace_frame &&
-                                 OcarinaTemporalEnabled() && !indirect_address && !list_slot &&
-                                 !frame_dump.Capturing();
+                                 OcarinaTemporalEnabled() &&
+                                 (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+                                  oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
+                                 !indirect_address && !list_slot && !frame_dump.Capturing();
     const bool defer_bind = can_replace || marking_effects || pipeline->HasWrittenStorageBuffers();
     ComputePipeline::BindCommand deferred_bind;
     switch (pipeline->Configure(*kepler_compute, *gpu_memory, scheduler, buffer_cache,
@@ -4280,15 +4292,27 @@ void RasterizerVulkan::DispatchCompute() {
     if (!replacement) {
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
     }
+    const auto replacement_failure =
+        replacement ? replacement->EvaluationFailureFlag() : nullptr;
+    const bool replacement_xess = replacement && replacement->UsedXeSS();
+    const u64 replacement_frame = render_trace_frame;
     scheduler.Record([this, pipeline, dim, byte_addressed_shadow, bind = std::move(deferred_bind),
-                      replacement, barrier_recorded](vk::CommandBuffer cmdbuf) {
+                      replacement, replacement_failure, replacement_xess, replacement_frame,
+                      barrier_recorded](vk::CommandBuffer cmdbuf) {
         if (!barrier_recorded) {
             RecordDispatchBarrier(cmdbuf);
         }
-        if (replacement && !replacement->EvaluationFailed()) {
+        if (replacement && !replacement->EvaluationFailed() &&
+                        !(replacement_failure &&
+                            replacement_failure->load(std::memory_order_acquire))) {
             return;
         }
         if (replacement) {
+            if (replacement_xess) {
+                u64 expected_frame = replacement_frame;
+                oot_dlss_frame.compare_exchange_strong(expected_frame, ~u64{0},
+                                                       std::memory_order_acq_rel);
+            }
             LOG_WARNING(Render_Vulkan, "Ocarina temporal evaluation failed; dispatching native upscaler");
         }
         if (bind) {
@@ -6057,10 +6081,12 @@ void RasterizerVulkan::ApplyOcarinaCamera(const ImageView& color, const OcarinaC
         refuse("no scene camera: its buffer is GPU-written", 0.0f, 0.0f);
         return;
     }
+    const bool allow_padding = oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss ||
+                               oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+                               oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess;
     const auto& values = facts.values;
     const auto camera = VideoCommon::DecodeOcarinaCamera(
-        values, color.size.width, color.size.height,
-        oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss);
+        values, color.size.width, color.size.height, allow_padding);
     if (camera.issue != VideoCommon::OcarinaCameraIssue::None) {
         refuse(camera.issue == VideoCommon::OcarinaCameraIssue::Extent
                    ? "no scene camera: its size does not match the scene target"
@@ -6098,28 +6124,30 @@ void RasterizerVulkan::ApplyOcarinaFacts(const OcarinaDrawFacts& facts) {
 
 void RasterizerVulkan::UpdateOcarinaJitter() {
     std::array<f32, 2> want{};
-    // Only while FSR or DLSS replaced the previous frame's upscale: a frame the game upscales itself
+    // Only while an upscaler replaced the previous frame's upscale: a frame the game upscales itself
     // would show the offset as a shake. Only draws that depth-test against the scene depth at
     // the scene size, so a depth pre-pass and the colour passes move together; shadow maps,
     // half-size passes and full-screen passes (which keep the depth bound without using it, as
     // #678 found, some with depth writes on: with the test off nothing writes depth) stay put.
     const auto& regs = DrawEngine().regs;
-    // DLSS takes the same offsets as FSR: unjittered, it saw the same samples every frame and
-    // built horizontal stripes in its history over smooth skies and haze.
-    const bool jittered = oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
-                          oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss;
-    if (jittered && oot_motion.extent.width != 0 &&
-        oot_dlss_frame && *oot_dlss_frame + 1 >= render_trace_frame && regs.depth_test_enable) {
+    const u64 upscale_frame = oot_dlss_frame.load(std::memory_order_acquire);
+    if ((oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
+        oot_motion.extent.width != 0 && upscale_frame != ~u64{0} &&
+        upscale_frame + 1 >= render_trace_frame && regs.depth_test_enable) {
         const auto& targets = texture_cache.GetRenderTargets();
         if (targets.depth_buffer_id) {
             const auto& depth = texture_cache.GetImageView(targets.depth_buffer_id);
-            if (depth.size.width == oot_motion.extent.width &&
-                depth.size.height == oot_motion.extent.height && !depth.IsRescaled()) {
+            if (oot_motion.SceneSized(depth.size.width, depth.size.height) &&
+                !depth.IsRescaled()) {
+                // Halton (2, 3) with the temporal upscaler's phase count for the prior frame's scale.
                 // AMD's phase count for the last FSR frame's scale.
                 const u32 index = static_cast<u32>(render_trace_frame % oot_jitter_phases) + 1;
                 const auto driver = device.GetDriverID();
-                want = VideoCommon::OcarinaJitter(index, driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
-                                                             driver == VK_DRIVER_ID_AMD_OPEN_SOURCE);
+                const bool amd_driver = driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                                        driver == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+                want = VideoCommon::OcarinaJitter(index, amd_driver);
                 oot_jitter_frame = render_trace_frame;
                 oot_jitter_offset = want;
             }
@@ -6397,11 +6425,16 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     // At the DLSS Performance render scale (1920x1080) the game upscales to 2560x1440 with its
     // 3/4 pass instead (QuincyForbes' f7d0938b5b). The scale is the one the game started with,
     // whatever quality is chosen since.
-    const bool pass_1440p = target_1440p && (pass == OneToOne || pass == Scaled ||
-                                             (pass == ThreeQuarter && oot_performance_scale));
+    const bool three_quarter_1440p =
+        pass == ThreeQuarter &&
+        Settings::AppliedOcarinaRenderScale() == Settings::OcarinaRenderScale::Scale75 &&
+        target.size.width == 2560 && target.size.height == 1440;
+    const bool pass_1440p = target_1440p &&
+                            (pass == OneToOne || pass == Scaled || three_quarter_1440p);
     // Handheld with the Max Resolution add-on: FSR runs as native AA. DLAA through it is untested.
     const bool native_size = pass == OneToOne && !target_1440p;
-    if (native_size && oot_backend != VideoCommon::OcarinaUpscaleBackend::Fsr) {
+    if (native_size && oot_backend != VideoCommon::OcarinaUpscaleBackend::Fsr &&
+        oot_backend != VideoCommon::OcarinaUpscaleBackend::Xess) {
         return fail("the full-size pass is replaced only by FSR");
     }
     const bool upscale_4k = pass_1440p && !native_resolution;
@@ -6430,6 +6463,82 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
     // Without Link's pose the mesh stays empty and the motion comes from the camera alone.
     OcarinaActorMesh mesh{};
     ReadOcarinaActor(mesh);
+    const VkExtent2D target_extent{target.size.width, target.size.height};
+    const auto framebuffer_layout = emu_window.GetFramebufferLayout();
+    const auto& screen = framebuffer_layout.screen;
+    const VkExtent2D window_extent{screen.GetWidth(), screen.GetHeight()};
+    const bool new_output_setting =
+        Settings::values.ocarina_upscale_output.GetValue() !=
+        Settings::OcarinaUpscaleOutput::Legacy;
+    const bool window_sized_output =
+        upscale_4k &&
+        (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
+        (window_extent.width != 0 && window_extent.height != 0);
+    std::array<f32, 2> jitter{};
+    if (oot_jitter_frame == render_trace_frame) {
+        jitter = oot_jitter_offset;
+    }
+    const auto resolved_output =
+        Settings::OcarinaUpscaleOutputResolution(window_extent.width, window_extent.height);
+    VkExtent2D independent_output{resolved_output.width, resolved_output.height};
+    if (independent_output.width == 0 || independent_output.height == 0) {
+        independent_output = {3840, 2160};
+    }
+    const VkExtent2D output_extent =
+        native_resolution ? extent
+        : upscale_4k && new_output_setting &&
+                  (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+                   oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess)
+            ? independent_output
+        : window_sized_output ? window_extent
+        : upscale_4k ? VkExtent2D{3840, 2160}
+                     : target_extent;
+    if (oot_live_dlss) {
+        oot_live_dlss->TrackCompositeOutputExtent(output_extent);
+    }
+    const u32 max_image_dimension =
+        device.GetPhysical().GetProperties().limits.maxImageDimension2D;
+    VkExtent2D fsr_output_extent = output_extent;
+    bool fsr_ratio_clamped = false;
+    if (fsr_output_extent.width < extent.width || fsr_output_extent.height < extent.height) {
+        fsr_output_extent = extent;
+    }
+    const f64 fsr_ratio = std::max(
+        static_cast<f64>(fsr_output_extent.width) / extent.width,
+        static_cast<f64>(fsr_output_extent.height) / extent.height);
+    const f64 fsr_max_ratio = std::min(
+        4.0, std::min(static_cast<f64>(max_image_dimension) / extent.width,
+                      static_cast<f64>(max_image_dimension) / extent.height));
+    if (fsr_ratio > fsr_max_ratio) {
+        fsr_output_extent = {
+            static_cast<u32>(std::llround(extent.width * fsr_max_ratio)),
+            static_cast<u32>(std::llround(extent.height * fsr_max_ratio)),
+        };
+        fsr_ratio_clamped = true;
+    }
+    if (oot_allocation_failed) {
+        const bool same_output =
+            oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr
+                ? oot_failed_fsr_output_extent.width == fsr_output_extent.width &&
+                      oot_failed_fsr_output_extent.height == fsr_output_extent.height
+                : oot_failed_output_extent.width == output_extent.width &&
+                      oot_failed_output_extent.height == output_extent.height &&
+                      oot_failed_fsr_output_extent.width == fsr_output_extent.width &&
+                      oot_failed_fsr_output_extent.height == fsr_output_extent.height;
+        if (oot_failed_input_extent.width == extent.width &&
+            oot_failed_input_extent.height == extent.height &&
+            same_output) {
+            return fail("temporal allocation previously failed at this extent");
+        }
+        oot_allocation_failed = false;
+    }
+    if ((oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess) &&
+        (fsr_output_extent.width > max_image_dimension ||
+         fsr_output_extent.height > max_image_dimension)) {
+        return fail("FSR reconstruction extent exceeds the device image limit");
+    }
     try {
         const auto target_view =
             target.StorageView(Shader::TextureType::Color2D, Shader::ImageFormat::Typeless, false);
@@ -6443,17 +6552,12 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
                 device, scheduler, descriptor_pool, compute_pass_descriptor_queue, memory_allocator,
                 staging_pool, *oot_backend);
         }
-        const VkExtent2D target_extent{target.size.width, target.size.height};
-        // The offset this frame's scene was drawn with (none when no scene draw was offset).
-        std::array<f32, 2> jitter{};
-        if (oot_jitter_frame == render_trace_frame) {
-            jitter = oot_jitter_offset;
-        }
-        const VkExtent2D output_extent = native_resolution ? extent
-                                         : upscale_4k      ? VkExtent2D{3840, 2160}
-                                                           : target_extent;
+        const bool xess_eligible = oot_backend != VideoCommon::OcarinaUpscaleBackend::Xess ||
+            (extent.width == color.size.width && extent.height == color.size.height &&
+             extent.width == depth.size.width && extent.height == depth.size.height);
         const bool recorded = oot_live_dlss->Record(color_view, depth.DepthView(), target_view,
-                                                   extent, output_extent, target_extent, oot_motion.current,
+                                                   extent, output_extent, fsr_output_extent,
+                                                   xess_eligible, target_extent, oot_motion.current,
                                                    oot_motion.previous, mesh, depth.ImageHandle(),
                                                    render_trace_frame, jitter,
                                                    {depth.size.width, depth.size.height});
@@ -6464,15 +6568,94 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             oot_live_dlss->SaveSceneReference(scene_reference);
             oot_4k_scene_frame = render_trace_frame;
             oot_4k_guest_present = VK_NULL_HANDLE;
+            oot_temporal_output_extent = output_extent;
         }
-        oot_dlss_frame = render_trace_frame;
+        const bool used_xess = oot_live_dlss->UsedXeSS();
+        const auto actual_backend = oot_live_dlss->UsedBackend();
+        const char* upscaler_name =
+            actual_backend == VideoCommon::OcarinaUpscaleBackend::Xess ? "XeSS"
+            : actual_backend == VideoCommon::OcarinaUpscaleBackend::Fsr
+                ? (oot_live_dlss->UsedFsr4() ? "FSR 4" : "FSR 3.1")
+            : actual_backend == VideoCommon::OcarinaUpscaleBackend::Dlss ? "DLSS"
+                                                                         : "Off";
+        const VkExtent2D xess_output = used_xess ? oot_live_dlss->XessOutputExtent()
+                                                 : VkExtent2D{};
+        if (fsr_ratio_clamped && !used_xess &&
+            (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+             oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess)) {
+            static VkExtent2D warned_input{};
+            static VkExtent2D warned_output{};
+            if (warned_input.width != extent.width || warned_input.height != extent.height ||
+                warned_output.width != output_extent.width ||
+                warned_output.height != output_extent.height) {
+                warned_input = extent;
+                warned_output = output_extent;
+                LOG_WARNING(Render_Vulkan,
+                            "Ocarina FSR reconstruction ratio {:.2f} exceeded limit {:.2f}; "
+                            "clamped to {}x{}",
+                            fsr_ratio, fsr_max_ratio, fsr_output_extent.width,
+                            fsr_output_extent.height);
+            }
+        }
+        const VkExtent2D reconstruction_extent =
+            used_xess && xess_output.width != 0 ? xess_output : fsr_output_extent;
+        const f32 log_ratio = static_cast<f32>(reconstruction_extent.width) /
+                              static_cast<f32>(std::max(extent.width, 1U));
+        static u64 logged_contract_frame{};
+        static bool logged_contract{};
+        static VideoCommon::OcarinaUpscaleBackend logged_backend{};
+        static std::array<u32, 10> logged_dimensions{};
+        static bool logged_fsr4{};
+        static const bool trace_contract =
+            std::getenv("EDEN_NX2_DLSS_CONTRACT_TRACE") != nullptr;
+        const bool used_fsr4 = oot_live_dlss->UsedFsr4();
+        const std::array<u32, 10> dimensions{
+            extent.width, extent.height, reconstruction_extent.width, reconstruction_extent.height,
+            output_extent.width, output_extent.height, window_extent.width, window_extent.height,
+            xess_output.width, xess_output.height,
+        };
+        const bool contract_changed = !logged_contract || logged_backend != actual_backend ||
+                                      logged_dimensions != dimensions || logged_fsr4 != used_fsr4;
+        const bool trace_frame = trace_contract && logged_contract_frame != render_trace_frame;
+        if (contract_changed || trace_frame) {
+            LOG_INFO(Render_Vulkan,
+                     "Ocarina upscale: upscaler={} input={}x{} reconstruction={}x{} "
+                     "presentation={}x{} window={}x{} ratio={:.2f}",
+                     upscaler_name, extent.width, extent.height, reconstruction_extent.width,
+                     reconstruction_extent.height, output_extent.width, output_extent.height,
+                     window_extent.width, window_extent.height, log_ratio);
+        }
+        logged_contract_frame = render_trace_frame;
+        logged_contract = true;
+        logged_backend = actual_backend;
+        logged_dimensions = dimensions;
+        logged_fsr4 = used_fsr4;
+        oot_dlss_frame.store(render_trace_frame, std::memory_order_release);
         // AMD's jitter phase count for FSR: 8 * (output / render width)^2, so 18 for 1440p -> 4K
         // and 8 for native AA.
-        const f32 ratio = static_cast<f32>(output_extent.width) / static_cast<f32>(extent.width);
-        oot_jitter_phases = std::max(1U, static_cast<u32>(8.0f * ratio * ratio));
+        oot_jitter_phases = std::max(1U, static_cast<u32>(8.0f * log_ratio * log_ratio));
         oot_fallback_reason = nullptr;
         return true;
     } catch (const vk::Exception& error) {
+        const VkResult result = error.GetResult();
+        if (result == VK_ERROR_DEVICE_LOST) {
+            throw;
+        }
+        if ((result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) &&
+            (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+             oot_backend == VideoCommon::OcarinaUpscaleBackend::Xess)) {
+            scheduler.Finish();
+            oot_live_dlss.reset();
+            oot_allocation_failed = true;
+            oot_failed_input_extent = extent;
+            oot_failed_output_extent = output_extent;
+            oot_failed_fsr_output_extent = fsr_output_extent;
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal allocation failed: {}; using the guest dispatch and "
+                        "retrying after the next extent change",
+                        error.what());
+            return false;
+        }
         LOG_WARNING(Render_Vulkan, "Ocarina temporal upscaling unavailable: {}", error.what());
         oot_live_failed = true;
         oot_temporal_state.store(0, std::memory_order_release);
@@ -6989,6 +7172,11 @@ void RasterizerVulkan::InlineToMemoryPiece(GPUVAddr address, size_t copy_size,
 std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     const Tegra::FramebufferConfig& config, DAddr framebuffer_addr, u32 pixel_stride) {
     RENDER_LEND_RESULT(AccelerateDisplay(config, framebuffer_addr, pixel_stride))
+    if (oot_live_dlss && (oot_live_dlss->UsedXeSS() || oot_live_dlss->XeSSFailed() ||
+                          oot_live_dlss->XeSSPending())) {
+        scheduler.WaitWorker();
+        oot_live_dlss->CleanupFailedXeSS();
+    }
     if (!framebuffer_addr) {
         return {};
     }
@@ -7021,21 +7209,32 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     info.height = image_view->size.height;
     info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
     info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
-    info.anti_aliased = oot_dlss_frame == render_trace_frame && !oot_live_dlss->EvaluationFailed();
+    const bool xess_succeeded = oot_live_dlss && oot_live_dlss->UsedXeSS() &&
+                                oot_live_dlss->EvaluationSucceededThisFrame();
+    const bool replacement_succeeded =
+        oot_dlss_frame.load(std::memory_order_acquire) == render_trace_frame && oot_live_dlss &&
+        !oot_live_dlss->EvaluationFailed() && !oot_live_dlss->EvaluationFailedThisFrame() &&
+        (!oot_live_dlss->UsedXeSS() || xess_succeeded);
+    info.anti_aliased = replacement_succeeded;
     if (oot_4k_scene_frame == render_trace_frame && info.image &&
         info.image == oot_4k_guest_present && info.image_view &&
         info.width == 2560 && info.height == 1440 && !scaled &&
         image_view->format == VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM &&
-        !oot_live_dlss->EvaluationFailed() && !frame_dump.Capturing()) {
+        replacement_succeeded && !frame_dump.Capturing()) {
         try {
-            oot_live_dlss->Composite4k(info.image_view, render_trace_frame);
-            info.image = oot_live_dlss->CompositedImage();
-            info.image_view = oot_live_dlss->CompositedView();
-            info.scaled_width = 3840;
-            info.scaled_height = 2160;
-            info.already_upscaled = true;
+            if (oot_live_dlss->CompositeOutput(info.image_view, oot_temporal_output_extent,
+                                               render_trace_frame)) {
+                info.image = oot_live_dlss->CompositedImage();
+                info.image_view = oot_live_dlss->CompositedView();
+                info.scaled_width = oot_temporal_output_extent.width;
+                info.scaled_height = oot_temporal_output_extent.height;
+                info.already_upscaled = true;
+            }
         } catch (const vk::Exception& error) {
-            LOG_WARNING(Render_Vulkan, "Ocarina temporal 4K presentation unavailable: {}", error.what());
+            if (error.GetResult() == VK_ERROR_DEVICE_LOST) {
+                throw;
+            }
+            LOG_WARNING(Render_Vulkan, "Ocarina temporal presentation unavailable: {}", error.what());
             oot_live_failed = true;
             oot_temporal_state.store(0, std::memory_order_release);
             texture_cache_runtime.ocarina_fsr_failed = true; // samplers drop the FSR LOD bias

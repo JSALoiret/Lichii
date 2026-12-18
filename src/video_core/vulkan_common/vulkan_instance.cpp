@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "common/common_types.h"
@@ -22,9 +24,9 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #ifdef EGLANTINE_STREAMLINE
 #include <algorithm>
-#include <string>
 #include "video_core/vulkan_common/streamline.h"
 #endif
+#include "video_core/vulkan_common/xess_runtime.h"
 
 namespace Vulkan {
 namespace {
@@ -52,7 +54,8 @@ namespace {
 
 std::vector<const char*> RequiredExtensions(std::vector<VkExtensionProperties> const& properties,
                                             Core::Frontend::WindowSystemType window_type,
-                                            bool enable_validation) {
+                                            bool enable_validation,
+                                            std::deque<std::string>& extension_names) {
     std::vector<const char*> extensions;
     extensions.reserve(7);
     // Headless presents to VK_EXT_headless_surface where the driver has it (GPU trace replay).
@@ -113,18 +116,38 @@ std::vector<const char*> RequiredExtensions(std::vector<VkExtensionProperties> c
         HasExtension(properties, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 #ifdef EGLANTINE_STREAMLINE
-    // What NVIDIA's DLSS asks for through Streamline, where available. Static: the returned
-    // pointers must outlive this call.
-    static std::vector<std::string> streamline;
-    streamline = Streamline::InstanceExtensions();
+    // What NVIDIA's DLSS asks for through Streamline, where available.
+    const auto streamline = Streamline::InstanceExtensions();
     for (const std::string& name : streamline) {
         const bool available = HasExtension(properties, name.c_str());
         const bool listed = std::ranges::any_of(extensions, [&](const char* e) { return name == e; });
         if (available && !listed) {
-            extensions.push_back(name.c_str());
+            extension_names.push_back(name);
+            extensions.push_back(extension_names.back().c_str());
         }
     }
 #endif
+    auto xess = XeSS::InstanceExtensions();
+    if (XeSS::IsAvailable()) {
+        const auto missing = std::ranges::find_if(xess, [&](const std::string& name) {
+            return !std::ranges::any_of(properties, [&](const VkExtensionProperties& property) {
+                return name == property.extensionName;
+            });
+        });
+        if (missing != xess.end()) {
+            XeSS::Disable("the Vulkan instance lacks a required extension");
+            xess.clear();
+        }
+        for (const std::string& name : xess) {
+            const bool listed = std::ranges::any_of(extensions, [&](const char* extension) {
+                return name == extension;
+            });
+            if (!listed) {
+                extension_names.push_back(name);
+                extensions.push_back(extension_names.back().c_str());
+            }
+        }
+    }
     return extensions;
 }
 
@@ -173,18 +196,16 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan function pointers");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
-    // Enumerate instance extensions exactly once. RequiredExtensions() used to enumerate a second
-    // time internally; if the driver returned a different set between the two calls (a real TOCTOU
-    // seen on some AMD iGPU drivers), an extension added to the list could be missing from the
-    // verification snapshot, throwing EXTENSION_NOT_PRESENT on an otherwise valid launch. Sharing
-    // one snapshot for both the optional-extension probe and the final check removes that window.
+    // Enumerate instance extensions once so optional-extension probes and final validation share
+    // the same snapshot.
     auto const properties = vk::EnumerateInstanceExtensionProperties(dld);
     if (!properties) {
         LOG_ERROR(Render_Vulkan, "Failed to query instance extension properties");
         throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
     }
+    std::deque<std::string> extension_names;
     std::vector<const char*> const extensions =
-        RequiredExtensions(*properties, window_type, enable_validation);
+        RequiredExtensions(*properties, window_type, enable_validation, extension_names);
     if (!AreExtensionsSupported(*properties, extensions))
         throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
     std::vector<const char*> layers = Layers(enable_validation);
@@ -199,7 +220,7 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
     }
     vk::Instance instance =
         std::async([&] {
-            return vk::Instance::Create(available_version, layers, extensions, dld);
+            return vk::Instance::Create(required_version, layers, extensions, dld);
         }).get();
     if (!vk::Load(*instance, dld)) {
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan instance function pointers");
