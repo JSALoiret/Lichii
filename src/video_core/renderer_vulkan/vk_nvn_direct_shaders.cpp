@@ -352,7 +352,19 @@ public:
     }
 
     u32 LocalMemorySize() const override {
-        return local_memory_size;
+        if (local_memory_size != 0 || stage != Shader::Stage::Compute) {
+            return local_memory_size;
+        }
+        // Compute's control section is not read for its local memory, so a compute program
+        // that spills (LDL / STL) would see 0 bytes: its stores dropped, and a load emitted
+        // against a local array never declared (abort in OpAccessChain, Zelda OoT precache).
+        // Give it a fallback; DM_NVN_COMPUTE_LMEM sets another size in bytes.
+        static const u32 fallback = [] {
+            const char* const value = std::getenv("DM_NVN_COMPUTE_LMEM");
+            const unsigned long bytes = value ? std::strtoul(value, nullptr, 0) : 0;
+            return bytes != 0 ? static_cast<u32>((bytes + 15) & ~15UL) : 0x1000U;
+        }();
+        return fallback;
     }
 
     u32 SharedMemorySize() const override {
