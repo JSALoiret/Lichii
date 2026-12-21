@@ -199,6 +199,7 @@ private:
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
     MemoryAllocator& memory_allocator;
     u32 queued_decodes{};
+    size_t queued_bytes{};
 };
 
 /// Compresses an RGBA8 image level to BC1 or BC3 blocks in a buffer (bc_encoder.comp).
