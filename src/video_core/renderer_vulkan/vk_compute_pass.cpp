@@ -805,6 +805,10 @@ u32 AstcFlushBatch() {
     return batch;
 }
 
+/// Cap on staging bytes held by unsubmitted waiting decodes. StagingBufferPool can only
+/// reclaim the previous tick (#1993), so too much queued staging starves ReleaseMemoryLocked.
+constexpr size_t kMaxQueuedAstcBytes = 16ULL * 1024 * 1024;
+
 /// One line every 5 s, same shape as the per-texture flush log. A queued decode counts
 /// even when its submit is still ahead; a submit only adds the host wait.
 void AccountQueuedDecode(bool count_decode, std::chrono::nanoseconds wait) {
@@ -1047,12 +1051,14 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
     // GPU finishes that buffer's tick (IsFree), so several can share one submit. The input is
     // not reused while the tick is still current. EDEN_NX2_ASTC_FLUSH=0 waits for the host GPU
     // to go idle instead of only submitting. EDEN_NX2_ASTC_FLUSH_BATCH=1 submits every texture.
+    // Cap queued staging bytes so ReleaseMemoryLocked (#1993) is not starved by unsubmitted maps.
     if (!target.wait) {
         return;
     }
     ++queued_decodes;
+    queued_bytes += map.mapped_span.size();
     AccountQueuedDecode(true, std::chrono::nanoseconds::zero());
-    if (queued_decodes >= AstcFlushBatch()) {
+    if (queued_decodes >= AstcFlushBatch() || queued_bytes >= kMaxQueuedAstcBytes) {
         SubmitQueuedDecodes();
     }
 }
@@ -1065,9 +1071,15 @@ void ASTCDecoderPass::FlushPending() {
     // empty. Finish mode still waits: the decode was asked to idle the host GPU.
     if (!scheduler.RecordedSinceSubmit()) {
         queued_decodes = 0;
+        queued_bytes = 0;
         if (!AstcFlushOnly()) {
             const auto start = std::chrono::steady_clock::now();
-            scheduler.Finish();
+            // Wait for the tick Present already submitted; Finish() would SubmitExecution an
+            // empty buffer first. Wait(tick) with tick < CurrentTick does not Flush.
+            const u64 current_tick = scheduler.CurrentTick();
+            if (current_tick > 0) {
+                scheduler.Wait(current_tick - 1);
+            }
             AccountQueuedDecode(false, std::chrono::steady_clock::now() - start);
         }
         return;
@@ -1077,6 +1089,7 @@ void ASTCDecoderPass::FlushPending() {
 
 void ASTCDecoderPass::SubmitQueuedDecodes() {
     queued_decodes = 0;
+    queued_bytes = 0;
     const auto start = std::chrono::steady_clock::now();
     if (AstcFlushOnly()) {
         scheduler.Flush();
