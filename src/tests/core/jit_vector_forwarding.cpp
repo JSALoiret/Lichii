@@ -45,4 +45,20 @@ TEST_CASE("A64 forwards a D write to a Q read only with a known zero upper half"
                                                inst.GetArg(0).GetA64VecRef() == Vec::V0;
                                     });
     CHECK(reload == expect_reload);
+
+    if (!expect_reload) {
+        const auto stored_value = [&](IR::Opcode opcode, Vec reg) -> const IR::Inst* {
+            for (const auto& inst : block.instructions) {
+                if (inst.GetOpcode() == opcode && inst.GetArg(0).GetA64VecRef() == reg) {
+                    const auto value = inst.GetArg(1);
+                    return value.IsImmediate() ? nullptr : value.GetInstRecursive();
+                }
+            }
+            return nullptr;
+        };
+        const auto* cleared = stored_value(IR::Opcode::A64SetD, Vec::V0);
+        REQUIRE(cleared != nullptr);
+        CHECK(cleared->GetOpcode() == IR::Opcode::VectorZeroUpper);
+        CHECK(stored_value(IR::Opcode::A64SetQ, Vec::V3) == cleared);
+    }
 }
