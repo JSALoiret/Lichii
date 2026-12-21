@@ -536,6 +536,11 @@ static void A64GetSetElimination(IR::Block& block) {
     const auto do_get = [&block](RegisterInfo& info, bool is_valid, Iterator get_inst, TrackingType tracking_type) {
         if (is_valid && !info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
             get_inst->ReplaceUsesWith(info.register_value);
+        } else if (is_valid && info.set_instruction_present && info.tracking_type == TrackingType::D &&
+                   tracking_type == TrackingType::Q && !info.register_value.IsImmediate() &&
+                   info.register_value.GetInstRecursive()->GetOpcode() == IR::Opcode::VectorZeroUpper) {
+            // The D write already provides all 128 bits, including the cleared upper half.
+            get_inst->ReplaceUsesWith(info.register_value);
         } else if (is_valid && !info.register_value.IsEmpty()
             && tracking_type == TrackingType::W
             && info.tracking_type == TrackingType::X) {
