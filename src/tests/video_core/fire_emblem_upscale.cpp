@@ -7,6 +7,7 @@
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ampere/instruction.h"
 #include "video_core/fire_emblem_upscale.h"
+#include "video_core/legends_za_upscale.h"
 #include "video_core/scarlet_upscale.h"
 
 namespace {
@@ -25,17 +26,43 @@ TICEntry Image(u32 address, u32 width, u32 height) {
 }
 } // namespace
 
+TEST_CASE("Legends Z-A pairs the captured passes only for its own title", "[za_upscale]") {
+    namespace ZA = VideoCommon::LegendsZA;
+    CHECK(ZA::Matches(ZA::ProgramId, 0xe5efe04581720f15ULL));
+    CHECK(ZA::Matches(ZA::ProgramId, 0x8022a0df765cbcfbULL));
+    CHECK_FALSE(ZA::Matches(FE::DuskbloodsProgramId, ZA::PrepassKey));
+    CHECK_FALSE(ZA::Matches(ZA::ProgramId, FE::DuskbloodsOutputProgramKey));
+    CHECK(ZA::UseTemporal(false, nullptr));
+    CHECK_FALSE(ZA::UseTemporal(true, nullptr));
+    CHECK_FALSE(ZA::UseTemporal(false, "native"));
+    CHECK(ZA::ValidRegion(1484, 834));
+    CHECK(ZA::ValidRegion(1408, 792));
+    CHECK_FALSE(ZA::ValidRegion(1484, 792));
+    CHECK_FALSE(ZA::ValidRegion(0, 0));
+    CHECK_FALSE(ZA::ValidRegion(3840, 2160));
+    constexpr std::array size{1484U, 834U};
+    constexpr std::array jitter{0.25f, -0.125f};
+    constexpr std::array output_jitter{-0.125f, 0.25f};
+    CHECK(ZA::MatchesOutput(size, jitter, {1483, 833}, {2560, 1440}, output_jitter));
+    CHECK_FALSE(ZA::MatchesOutput(size, jitter, {1483, 833}, {2560, 1440}, jitter));
+    CHECK_FALSE(ZA::MatchesOutput(size, jitter, {1407, 791}, {2560, 1440}, output_jitter));
+    CHECK_FALSE(ZA::MatchesOutput(size, jitter, {1483, 833}, {3840, 2160}, output_jitter));
+    CHECK(ZA::MotionScale(1484, 834) == std::array{1.0f / 1484, -1.0f / 834});
+}
+
 TEST_CASE("Scarlet host upscale selects only the captured native output", "[scarlet_upscale]") {
     namespace S = VideoCommon::ScarletUpscale;
     REQUIRE(S::Matches(0x0400A3D008C5C000ULL, 0xdc534c4a6aef2e2cULL));
     REQUIRE_FALSE(S::Matches(FE::FastFusionProgramId, S::OutputKey));
     REQUIRE_FALSE(S::Matches(S::ProgramId, 0x3b66dbfc47b43c19ULL));
     REQUIRE_FALSE(S::Matches(S::ProgramId, FE::FastFusionPrepassProgramKey));
-    REQUIRE(S::Enabled(true, false, nullptr));
-    REQUIRE(S::Enabled(true, false, "dlss"));
-    REQUIRE_FALSE(S::Enabled(false, false, nullptr));
-    REQUIRE_FALSE(S::Enabled(true, true, nullptr));
-    REQUIRE_FALSE(S::Enabled(true, false, "native"));
+    REQUIRE(S::Enabled(false, nullptr));
+    REQUIRE(S::Enabled(false, ""));
+    REQUIRE(S::Enabled(false, "dlss"));
+    REQUIRE(S::Enabled(false, "fsr"));
+    REQUIRE_FALSE(S::Enabled(true, nullptr));
+    REQUIRE_FALSE(S::Enabled(false, "native"));
+    REQUIRE_FALSE(S::Enabled(false, "spatial"));
 }
 
 TEST_CASE("Scarlet decodes the output pass subregion and jitter", "[scarlet_upscale]") {

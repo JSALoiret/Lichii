@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -95,7 +96,7 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
         {83, C<&IHidServer::IsFirmwareUpdateAvailableForSixAxisSensor>, "IsFirmwareUpdateAvailableForSixAxisSensor"},
         {84, C<&IHidServer::EnableSixAxisSensorUnalteredPassthrough>, "EnableSixAxisSensorUnalteredPassthrough"},
         {85, C<&IHidServer::IsSixAxisSensorUnalteredPassthroughEnabled>, "IsSixAxisSensorUnalteredPassthroughEnabled"},
-        {86, &IHidServer::StubReplyZeroed, "StoreSixAxisSensorCalibrationParameter"},
+        {86, &IHidServer::TraceImuCommand, "StoreSixAxisSensorCalibrationParameter"},
         {87, C<&IHidServer::LoadSixAxisSensorCalibrationParameter>, "LoadSixAxisSensorCalibrationParameter"},
         {88, C<&IHidServer::GetSixAxisSensorIcInformation>, "GetSixAxisSensorIcInformation"},
         {89, C<&IHidServer::ResetIsSixAxisSensorDeviceNewlyAssigned>, "ResetIsSixAxisSensorDeviceNewlyAssigned"},
@@ -163,11 +164,11 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
         {310, C<&IHidServer::ResetSevenSixAxisSensorTimestamp>, "ResetSevenSixAxisSensorTimestamp"},
         {311, &IHidServer::StubReplyZeroed, "Unknown311"},
         {312, &IHidServer::StubReplyZeroed, "Unknown312"},
-        {320, &IHidServer::StubReplyZeroed, "EnableNpadImu"}, //21.0.0+
-        {321, &IHidServer::StubReplyZeroed, "DisableNpadImu"}, //21.0.0+
-        {322, &IHidServer::StubReplyZeroed, "Unknown322"},
-        {323, &IHidServer::StubReplyZeroed, "Unknown323"},
-        {324, &IHidServer::StubReplyZeroed, "Unknown324"},
+        {320, &IHidServer::TraceImuCommand, "EnableNpadImu"}, //21.0.0+
+        {321, &IHidServer::TraceImuCommand, "DisableNpadImu"}, //21.0.0+
+        {322, &IHidServer::TraceImuCommand, "Unknown322"},
+        {323, &IHidServer::TraceImuCommand, "Unknown323"},
+        {324, &IHidServer::TraceImuCommand, "Unknown324"},
         {400, C<&IHidServer::IsUsbFullKeyControllerEnabled>, "IsUsbFullKeyControllerEnabled"},
         {401, &IHidServer::StubReplyZeroed, "EnableUsbFullKeyController"},
         {402, &IHidServer::StubReplyZeroed, "IsUsbFullKeyControllerConnected"},
@@ -432,6 +433,21 @@ Result IHidServer::DeactivateSixAxisSensor(u32 joy_xpad_id) {
 
     // This function has been stubbed since 10.0.0+
     R_SUCCEED();
+}
+
+void IHidServer::TraceImuCommand(HLERequestContext& ctx) {
+    const u32 command = ctx.GetCommand();
+    const u32 bit = 1u << (command == 86 ? 0u : command - 319u);
+    static std::atomic<u32> seen{};
+    // JoyCon2Link Direct motion preview only. With Direct off these stay silent stubs.
+    if (Settings::values.enable_joycon2link_direct.GetValue() &&
+        (seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+        LOG_WARNING(Service_HID,
+                    "Motion preview: HID command {} read={} bytes write={} bytes",
+                    command, ctx.CanReadBuffer() ? ctx.GetReadBufferSize() : 0,
+                    ctx.CanWriteBuffer() ? ctx.GetWriteBufferSize() : 0);
+    }
+    StubReplyZeroed(ctx);
 }
 
 Result IHidServer::GetSixAxisSensorLifoHandle(

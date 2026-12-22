@@ -3098,6 +3098,7 @@ void RasterizerVulkan::DrawTexture() {
     FlushWork();
 
     std::scoped_lock l{texture_cache.mutex};
+    texture_cache_runtime.EndDepthFeedback();
     texture_cache.SynchronizeDescriptors(false);
     texture_cache.UpdateRenderTargets(false);
 
@@ -3416,6 +3417,7 @@ void RasterizerVulkan::ClearImpl(Maxwell& regs, u32 layer_count) {
     }
 
     std::scoped_lock lock{texture_cache.mutex};
+    texture_cache_runtime.EndDepthFeedback();
     texture_cache.UpdateRenderTargets(true, layer_count);
     const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
     if (frame_dump.Capturing()) {
@@ -3883,6 +3885,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         return;
     }
     std::scoped_lock lock{texture_cache.mutex};
+    texture_cache_runtime.EndDepthFeedback();
     ComputePipeline* const pipeline = dispatch.pipeline;
     const bool direct = !dispatch.indirect && !dispatch.list_slot;
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
@@ -4012,6 +4015,7 @@ void RasterizerVulkan::DispatchCompute() {
         return;
     }
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    texture_cache_runtime.EndDepthFeedback();
     std::optional<ByteAddressedShadow> byte_addressed_shadow;
     buffer_cache.Nx2CollectListCopies(true);
     SCOPE_EXIT {
@@ -5517,10 +5521,7 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
 
 void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
     RENDER_LEND(ModifyGPUMemory(as_id, addr, size))
-    {
-        std::scoped_lock lock{texture_cache.mutex};
-        texture_cache.UnmapGPUMemory(as_id, addr, size);
-    }
+    texture_cache.UnmapGPUMemory(gpu, as_id, addr, size);
     buffer_cache.UnmapGPUMemory(as_id, addr, size);
 }
 
@@ -7263,7 +7264,8 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                                        const Tegra::DMA::ImageOperand& image_operand) {
     RENDER_LEND_RESULT(DmaBufferImageCopy<IS_IMAGE_UPLOAD>(copy_info, buffer_operand, image_operand))
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
-    const auto image_id = texture_cache.DmaImageId(image_operand, IS_IMAGE_UPLOAD);
+    const auto image_id =
+        texture_cache.DmaImageId(image_operand, copy_info, buffer_operand, IS_IMAGE_UPLOAD);
     if (image_id == VideoCommon::NULL_IMAGE_ID) {
         return false;
     }
@@ -7280,10 +7282,16 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
     if constexpr (!IS_IMAGE_UPLOAD) {
         download = prepare_image();
         const auto& [image, copy] = download;
+        if ((VideoCore::Surface::GetFormatType(image->info.format) ==
+                 VideoCore::Surface::SurfaceType::DepthStencil ||
+             image_operand.remap != Tegra::DMA::RemapKind::Identity) &&
+            !image->CanPackDepthStencil()) {
+            return false;
+        }
         if (image->CanPackDepthStencil()) {
             const u64 bpp = image_operand.bytes_per_pixel;
             const auto level = static_cast<u32>(copy.image_subresource.base_level);
-            if (!IsD24S8DmaLayout(bpp * copy_info.length_x, bpp * buffer_operand.pitch,
+            if (!IsD24S8DmaLayout(bpp * copy_info.length_x, buffer_operand.pitch,
                                   bpp * image_operand.params.origin.x.Value()) ||
                 buffer_operand.address % 4 != 0 || image->OutOfMemory() ||
                 level >= image->HostMipLevels() ||
@@ -7317,8 +7325,15 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
         if (offset % BytesPerBlock(image->info.format)) {
             return false;
         }
+        std::optional<bool> stencil_low_override;
+        if (image_operand.remap == Tegra::DMA::RemapKind::RotateRight1) {
+            stencil_low_override = true;
+        } else if (image_operand.remap == Tegra::DMA::RemapKind::RotateLeft1) {
+            stencil_low_override = false;
+        }
         texture_cache.DownloadImageIntoBuffer(image, buffer->Handle(), offset, copy_span,
-                                              buffer_operand.address, buffer_size);
+                                              buffer_operand.address, buffer_size,
+                                              stencil_low_override);
     }
     return true;
 }
@@ -8430,6 +8445,7 @@ void RasterizerVulkan::BindChannel(Tegra::Control::ChannelState& channel) {
                          [this, channel_id, engine = maxwell3d, mem = gpu_memory] {
                              {
                                  std::scoped_lock lock{texture_cache.mutex};
+                                 texture_cache_runtime.EndDepthFeedback();
                                  texture_cache.BindToChannel(channel_id);
                              }
                              query_cache.BindToChannel(channel_id);
@@ -8449,6 +8465,7 @@ void RasterizerVulkan::BindChannel(Tegra::Control::ChannelState& channel) {
     BindToChannel(channel_id);
     {
         std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        texture_cache_runtime.EndDepthFeedback();
         texture_cache.BindToChannel(channel_id);
         buffer_cache.BindToChannel(channel_id);
     }

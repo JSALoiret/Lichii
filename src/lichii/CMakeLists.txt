@@ -29,6 +29,7 @@ if(LICHII_TESTS)
         add_subdirectory(../tests/qt_settings_transfer ${CMAKE_BINARY_DIR}/qt_settings_transfer_tests)
         add_subdirectory(../tests/qt_spotlight_surfaces ${CMAKE_BINARY_DIR}/qt_spotlight_surfaces_tests)
         add_subdirectory(../tests/qt_whats_new ${CMAKE_BINARY_DIR}/qt_whats_new_tests)
+        add_subdirectory(../tests/qt_window_frame ${CMAKE_BINARY_DIR}/qt_window_frame_tests)
     else()
         message(STATUS "Qt6Test not found: skipping the Qt frontend tests")
     endif()
@@ -215,6 +216,7 @@ add_executable(lichii
 
     main.cpp
     nx2_switches.h
+    pc_trial.h pc_trial.cpp
 
     multiplayer/chat_room.cpp
     multiplayer/chat_room.h

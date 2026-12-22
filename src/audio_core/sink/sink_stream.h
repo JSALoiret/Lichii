@@ -251,7 +251,7 @@ public:
     /**
      * Waits for free space in the sample ring buffer
      */
-    void WaitFreeSpace(std::stop_token stop_token);
+    void WaitFreeSpace(std::stop_token stop_token, bool pace_bursts);
 
 protected:
     /**
@@ -301,6 +301,7 @@ private:
     std::atomic<u32> queued_buffers{};
     /// Largest host callback in frames: recent for renderer, lifetime for sysmix
     std::atomic<u64> largest_request_frames{};
+    std::chrono::steady_clock::time_point next_render{};
     /// Renderer request history, owned by the host callback
     u64 request_window_max{};
     u64 request_previous_max{};

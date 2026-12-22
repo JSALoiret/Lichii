@@ -653,6 +653,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
     case IR::Opcode::LoadStorageS16:
     case IR::Opcode::WriteStorageU16:
     case IR::Opcode::WriteStorageS16:
+    case IR::Opcode::WriteGlobalU16:
         info.used_storage_buffer_types |= IR::Type::U16;
         break;
     case IR::Opcode::LoadStorage32:
@@ -1060,6 +1061,113 @@ void RejectPatchAccessOutsideTessellation(Stage stage, const IR::Inst& inst) {
     }
 }
 
+bool IsGlobalMemoryWrite(IR::Opcode opcode) {
+    switch (opcode) {
+    case IR::Opcode::WriteGlobalS8:
+    case IR::Opcode::WriteGlobalU8:
+    case IR::Opcode::WriteGlobalS16:
+    case IR::Opcode::WriteGlobalU16:
+    case IR::Opcode::WriteGlobal32:
+    case IR::Opcode::WriteGlobal64:
+    case IR::Opcode::WriteGlobal128:
+    case IR::Opcode::GlobalAtomicIAdd32:
+    case IR::Opcode::GlobalAtomicSMin32:
+    case IR::Opcode::GlobalAtomicUMin32:
+    case IR::Opcode::GlobalAtomicSMax32:
+    case IR::Opcode::GlobalAtomicUMax32:
+    case IR::Opcode::GlobalAtomicInc32:
+    case IR::Opcode::GlobalAtomicDec32:
+    case IR::Opcode::GlobalAtomicAnd32:
+    case IR::Opcode::GlobalAtomicOr32:
+    case IR::Opcode::GlobalAtomicXor32:
+    case IR::Opcode::GlobalAtomicExchange32:
+    case IR::Opcode::GlobalAtomicCompareExchange32:
+    case IR::Opcode::GlobalAtomicIAdd64:
+    case IR::Opcode::GlobalAtomicSMin64:
+    case IR::Opcode::GlobalAtomicUMin64:
+    case IR::Opcode::GlobalAtomicSMax64:
+    case IR::Opcode::GlobalAtomicUMax64:
+    case IR::Opcode::GlobalAtomicAnd64:
+    case IR::Opcode::GlobalAtomicOr64:
+    case IR::Opcode::GlobalAtomicXor64:
+    case IR::Opcode::GlobalAtomicExchange64:
+    case IR::Opcode::GlobalAtomicIAdd32x2:
+    case IR::Opcode::GlobalAtomicSMin32x2:
+    case IR::Opcode::GlobalAtomicUMin32x2:
+    case IR::Opcode::GlobalAtomicSMax32x2:
+    case IR::Opcode::GlobalAtomicUMax32x2:
+    case IR::Opcode::GlobalAtomicAnd32x2:
+    case IR::Opcode::GlobalAtomicOr32x2:
+    case IR::Opcode::GlobalAtomicXor32x2:
+    case IR::Opcode::GlobalAtomicExchange32x2:
+    case IR::Opcode::GlobalAtomicAddF32:
+    case IR::Opcode::GlobalAtomicAddF16x2:
+    case IR::Opcode::GlobalAtomicAddF32x2:
+    case IR::Opcode::GlobalAtomicMinF16x2:
+    case IR::Opcode::GlobalAtomicMinF32x2:
+    case IR::Opcode::GlobalAtomicMaxF16x2:
+    case IR::Opcode::GlobalAtomicMaxF32x2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsRoutableStorageDescriptor(const Info& info, const StorageBufferDescriptor& descriptor) {
+    if (info.native_global_bounds) {
+        return true;
+    }
+    constexpr u32 descriptor_size = 0x10;
+    if (descriptor.cbuf_index != 0 || descriptor.cbuf_offset < info.nvn_buffer_base) {
+        return false;
+    }
+    const u32 offset = descriptor.cbuf_offset - info.nvn_buffer_base;
+    if (offset % descriptor_size != 0) {
+        return false;
+    }
+    const u32 slot = offset / descriptor_size;
+    return slot < info.nvn_buffer_used.size() && info.nvn_buffer_used.test(slot);
+}
+
+void MarkRoutedGlobalWriteDescriptors(IR::Program& program) {
+    Info& info{program.info};
+    if (!info.stores_global_memory || info.storage_buffers_descriptors.empty()) {
+        return;
+    }
+    bool writes_all_routable{};
+    for (const IR::Block* const block : program.post_order_blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (!IsGlobalMemoryWrite(inst.GetOpcode())) {
+                continue;
+            }
+            const auto route{program.global_memory_route.find(&inst)};
+            if (route == program.global_memory_route.end() ||
+                route->second >= program.global_memory_routes.size()) {
+                writes_all_routable = true;
+                break;
+            }
+            for (const u32 index : program.global_memory_routes[route->second]) {
+                if (index < info.storage_buffers_descriptors.size() &&
+                    IsRoutableStorageDescriptor(info, info.storage_buffers_descriptors[index])) {
+                    info.storage_buffers_descriptors[index].is_written = true;
+                    info.storage_buffers_descriptors[index].write_extent = {};
+                }
+            }
+        }
+        if (writes_all_routable) {
+            break;
+        }
+    }
+    if (writes_all_routable) {
+        for (StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
+            if (IsRoutableStorageDescriptor(info, desc)) {
+                desc.is_written = true;
+                desc.write_extent = {};
+            }
+        }
+    }
+}
+
 } // Anonymous namespace
 
 void CollectShaderInfoPass(Environment& env, IR::Program& program) {
@@ -1105,6 +1213,7 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
         }
     }
     GatherInfoFromHeader(env, info, direct_stores);
+    MarkRoutedGlobalWriteDescriptors(program);
     info.position_on_far_plane = program.stage == Stage::VertexB && PositionOnFarPlane(program);
 }
 

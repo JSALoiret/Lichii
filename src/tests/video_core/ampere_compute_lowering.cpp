@@ -33,10 +33,15 @@ TEST_CASE("Ampere Ocarina high effective address negates the register base",
     }
 }
 
+TEST_CASE("Ampere array reduction reserves three coordinate registers", "[ampere][za_reduction]") {
+    const Instruction reduction{{(244U << 24) | 0x759fU, (4U << 29) | 0x8400U, 0x0010e000, 0}};
+    CHECK_FALSE(LowerToMaxwell(std::array{reduction, Exit}));
+}
+
 TEST_CASE("Ampere surface reductions preserve every U32 atomic operation",
           "[video_core][ampere]") {
     for (u32 op = 0; op < 8; ++op) {
-        for (const u32 dimension : {1U, 3U, 5U}) {
+        for (const u32 dimension : {1U, 3U, 4U, 5U}) {
             for (const u32 guard : {1U, 7U, 9U}) {
                 const Instruction instruction{{0x0400059fU | (guard << 12),
                     0x00008400U | (dimension << 29), 0x0010e000U | (op << 23), 0}};

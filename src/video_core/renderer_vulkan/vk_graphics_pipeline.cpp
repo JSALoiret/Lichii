@@ -21,6 +21,7 @@
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 
 #include "common/bit_field.h"
+#include "common/cityhash.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
@@ -665,6 +666,7 @@ GraphicsPipeline::GraphicsPipeline(
     GuestDescriptorQueue& guest_descriptor_queue_, DescriptorBufferRing& descriptor_buffer_ring_,
     const PipelineBuildQueue& build_queue,
     Common::ThreadWorker* fragment_workers,
+    GraphicsPipelineLibraryCache* library_cache_,
     PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
     const GraphicsPipelineCacheKey& key_, std::array<std::vector<u32>, NUM_STAGES> stages,
     const std::array<const Shader::Info*, NUM_STAGES>& infos,
@@ -674,6 +676,7 @@ GraphicsPipeline::GraphicsPipeline(
       pipeline_cache(pipeline_cache_), binaries{binaries_}, scheduler{scheduler_},
       guest_descriptor_queue{guest_descriptor_queue_},
       descriptor_buffer_ring{descriptor_buffer_ring_}, spirv{std::move(stages)},
+      library_cache{library_cache_},
       worker_only_build{build_queue.jobs && static_cast<bool>(emit_stages)},
       mesh_emulation{std::move(mesh_emulation_)} {
     for (size_t i = 0; i < key.state.color_formats.size(); ++i) {
@@ -1131,6 +1134,11 @@ GraphicsPipeline::GraphicsPipeline(
             for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
                 if (spirv[stage].empty()) {
                     continue;
+                }
+                if (library_cache) {
+                    spirv_hashes[stage] =
+                        Common::CityHash128(reinterpret_cast<const char*>(spirv[stage].data()),
+                                            spirv[stage].size() * sizeof(u32));
                 }
                 spv_modules[stage] =
                     BuildGuestShader(device, spirv[stage], key.unique_hashes[stage + 1]);
@@ -2177,8 +2185,13 @@ bool GraphicsPipeline::ConfigureRender(BackHalf& half,
         texture_cache.UpdateRenderTargets(false, 1, bounding_scissors);
         mesh_reads_target = HoistsMeshDispatches() && scheduler.HasHoistSlot() &&
                             texture_cache.SamplesRenderTarget(view_span);
-        texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         const bool views_retired = bound_view_serial != texture_cache.ImageViewRemovalSerial();
+        bool resolved_depth_feedback{};
+        if (!CheckDepthFeedbackLoop(view_span, stages_present, fragment_entry, views_retired,
+                                    resolved_depth_feedback)) {
+            return false;
+        }
+        texture_cache.CheckFeedbackLoop(view_span, bound_view_serial, resolved_depth_feedback);
         if (!CheckColorFeedbackLoop(view_span, stages_present, fragment_entry, views_retired)) {
             return false;
         }
@@ -3038,11 +3051,16 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         }
         mesh_reads_target = HoistsMeshDispatches() && scheduler.HasHoistSlot() &&
                             texture_cache.SamplesRenderTarget(sampled_span);
-        texture_cache.CheckFeedbackLoop(sampled_span, bound_view_serial);
         const bool views_retired = bound_view_serial != texture_cache.ImageViewRemovalSerial();
         const auto fragment_arrays = std::span(range_distinct.data(), range_distinct.size())
                                          .subspan((std::min)(fragment_range_start,
                                                              range_distinct.size()));
+        bool resolved_depth_feedback{};
+        if (!CheckDepthFeedbackLoop(view_span, Spec::enabled_stages, fragment_entry, views_retired,
+                                    resolved_depth_feedback, fragment_arrays)) {
+            return false;
+        }
+        texture_cache.CheckFeedbackLoop(sampled_span, bound_view_serial, resolved_depth_feedback);
         if (!CheckColorFeedbackLoop(view_span, Spec::enabled_stages, fragment_entry, views_retired,
                                     fragment_arrays)) {
             return false;
@@ -3287,8 +3305,13 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         const std::span<const VideoCommon::ImageViewInOut> view_span{delta_views};
         mesh_reads_target = HoistsMeshDispatches() && scheduler.HasHoistSlot() &&
                             texture_cache.SamplesRenderTarget(view_span);
-        texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         const bool views_retired = bound_view_serial != texture_cache.ImageViewRemovalSerial();
+        bool resolved_depth_feedback{};
+        if (!CheckDepthFeedbackLoop(view_span, configured_stages, fragment_entry, views_retired,
+                                    resolved_depth_feedback)) {
+            return false;
+        }
+        texture_cache.CheckFeedbackLoop(view_span, bound_view_serial, resolved_depth_feedback);
         if (!CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry, views_retired)) {
             return false;
         }
@@ -3320,6 +3343,120 @@ void GraphicsPipeline::KeepImageDescriptors(size_t stage, size_t first_entry) {
                                 static_cast<u32>(end_entry - first_entry)};
     kept_image_entries.insert(kept_image_entries.end(), entries + first_entry,
                               entries + end_entry);
+}
+
+bool GraphicsPipeline::CheckDepthFeedbackLoop(
+    std::span<const VideoCommon::ImageViewInOut> views,
+    const std::array<bool, NUM_STAGES>& stages, size_t fragment_entry, bool views_retired,
+    bool& resolved_depth_feedback,
+    std::span<const std::vector<VideoCommon::ImageViewInOut>* const> fragment_arrays) {
+    if (depth_feedback == VideoCommon::DepthFeedback::None) {
+        texture_cache.GetRuntime().EndDepthFeedback();
+        return true;
+    }
+    const auto depth_id = texture_cache.GetRenderTargets().depth_buffer_id;
+    if (!stages[4] || mesh_emulation || !depth_id) {
+        texture_cache.GetRuntime().EndDepthFeedback();
+        return true;
+    }
+    const ImageView& attachment = texture_cache.GetImageView(depth_id);
+    if (attachment.Samples() != VK_SAMPLE_COUNT_1_BIT ||
+        VideoCore::Surface::GetFormatType(attachment.format) !=
+            VideoCore::Surface::SurfaceType::Depth) {
+        texture_cache.GetRuntime().EndDepthFeedback();
+        return true;
+    }
+    if (depth_feedback == VideoCommon::DepthFeedback::Reuse &&
+        !texture_cache.GetRuntime().MatchesActiveDepthFeedback(attachment)) {
+        texture_cache.GetRuntime().EndDepthFeedback();
+        return true;
+    }
+    const auto matches = [&](const ImageView& sampled) {
+        return sampled.format == attachment.format &&
+               sampled.ImageHandle() == attachment.ImageHandle() &&
+               sampled.range == attachment.range;
+    };
+    const auto samples_attachment = [&](const auto& view) {
+        return view.id && matches(texture_cache.GetImageView(view.id));
+    };
+    const auto is_2d_texture_type = [](Shader::TextureType type) {
+        return type == Shader::TextureType::Color2D ||
+               type == Shader::TextureType::ColorArray2D ||
+               type == Shader::TextureType::Color2DRect;
+    };
+    size_t view_index{};
+    size_t separate_entry{};
+    for (size_t stage = 0; stage < 4; ++stage) {
+        if (!stages[stage]) {
+            continue;
+        }
+        const auto& info = stage_infos[stage];
+        view_index += Shader::NumDescriptors(info.texture_buffer_descriptors) +
+                      Shader::NumDescriptors(info.image_buffer_descriptors) +
+                      Shader::NumDescriptors(info.texture_descriptors) +
+                      Shader::NumDescriptors(info.image_descriptors);
+        if (stage_separates[4] && stage_separates[stage]) {
+            for (const auto& desc : info.texture_descriptors) {
+                if (Shader::IsSeparateTextureArray(desc)) {
+                    separate_entry += desc.count;
+                }
+            }
+        }
+    }
+    const auto& info = stage_infos[4];
+    view_index += Shader::NumDescriptors(info.texture_buffer_descriptors) +
+                  Shader::NumDescriptors(info.image_buffer_descriptors);
+    boost::container::small_vector<std::pair<size_t, VkImageView>, 4> feedback;
+    size_t array_index{};
+    for (const auto& desc : info.texture_descriptors) {
+        const bool separate = stage_separates[4] && Shader::IsSeparateTextureArray(desc);
+        size_t& entry = separate ? separate_entry : fragment_entry;
+        const auto* distinct =
+            desc.count >= HANDLE_ARRAY_MIN_COUNT && array_index < fragment_arrays.size()
+                ? fragment_arrays[array_index++]
+                : nullptr;
+        if (!is_2d_texture_type(desc.type) ||
+            (separate && distinct && !views_retired &&
+             std::ranges::none_of(*distinct, samples_attachment))) {
+            view_index += desc.count;
+            entry += desc.count;
+            continue;
+        }
+        for (u32 element = 0; element < desc.count; ++element, ++view_index, ++entry) {
+            const auto id = views[view_index].id;
+            if (!id) {
+                continue;
+            }
+            const ImageView* const sampled = views_retired ? texture_cache.TryGetImageView(id)
+                                                           : &texture_cache.GetImageView(id);
+            if (!sampled || !matches(*sampled)) {
+                continue;
+            }
+            // A reused slot or fallback descriptor can refer to a different Vulkan view.
+            const VkImageView original = separate ? current_separate_set->images[entry].imageView
+                : guest_descriptor_queue.UpdateData()[entry].image.imageView;
+            if (!original || original != sampled->Handle(desc.type)) {
+                continue;
+            }
+            const VkImageView snapshot = texture_cache.GetRuntime().ResolveDepthFeedback(
+                *sampled, attachment, desc.type, depth_feedback);
+            if (snapshot) {
+                resolved_depth_feedback = true;
+                if (separate) {
+                    feedback.emplace_back(entry, snapshot);
+                } else {
+                    guest_descriptor_queue.ReplaceSampledImage(entry, snapshot);
+                }
+            }
+        }
+    }
+    if (!feedback.empty()) {
+        current_separate_set = GetSeparateSetCache(*separate_pool)
+                                   .WithFeedback(device, scheduler, separate_set_layout,
+                                                 separate_arrays, *current_separate_set, feedback);
+        return current_separate_set != nullptr;
+    }
+    return true;
 }
 
 bool GraphicsPipeline::CheckColorFeedbackLoop(
@@ -4408,13 +4545,22 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         shader_stages.size() == 2 && shader_stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
         shader_stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
         try {
+            const std::array<u128, 2> stage_spirv_hashes{spirv_hashes[0],
+                                                         spirv_hashes[NUM_STAGES - 1]};
+            const std::array<u64, 2> stage_shader_names{key.unique_hashes[1],
+                                                        key.unique_hashes[5]};
             auto linked = BuildFastLinkedGraphicsPipeline(logical, *pipeline_cache, pipeline_ci,
-                                                          *fragment_workers);
-            linked_libraries = std::move(linked.libraries);
+                                                          *fragment_workers, library_cache,
+                                                          stage_spirv_hashes, stage_shader_names);
+            interface_libraries = std::move(linked.interface_libraries);
+            shader_libraries = std::move(linked.shader_libraries);
             pipeline = std::move(linked.pipeline);
         } catch (const vk::Exception& exception) {
             if (exception.GetResult() == VK_ERROR_DEVICE_LOST) {
                 throw;
+            }
+            if (library_cache) {
+                library_cache->RecordFallback();
             }
             LOG_WARNING(Render_Vulkan,
                         "Fast-linking graphics pipeline {:016x} failed ({}); building it whole",

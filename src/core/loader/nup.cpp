@@ -10,7 +10,6 @@
 
 #include "common/logging.h"
 #include "common/settings.h"
-#include "common/string_util.h"
 #include "core/core.h"
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/nup_container.h"
@@ -104,29 +103,6 @@ std::unique_ptr<FileSys::NACP> BuildNacp(const NupContainer::PackageInfo& base,
     return nacp;
 }
 
-std::string DecodeVersion(u32 version) {
-    if (version == 0) {
-        return {};
-    }
-    return fmt::format("{}.{}.{}", version >> 16, (version >> 8) & 0xFF, version & 0xFF);
-}
-
-std::string PackageDisplayVersion(const NupContainer::PackageInfo& package) {
-    if (!package.display_version.empty()) {
-        return package.display_version;
-    }
-    constexpr auto offset = offsetof(FileSys::RawNACP, version_string);
-    constexpr auto size = sizeof(FileSys::RawNACP::version_string);
-    if (package.nacp.size() >= offset + size) {
-        auto version = Common::StringFromFixedZeroTerminatedBuffer(
-            reinterpret_cast<const char*>(package.nacp.data() + offset), size);
-        if (!version.empty()) {
-            return version;
-        }
-    }
-    return DecodeVersion(package.version);
-}
-
 } // namespace
 
 AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
@@ -217,9 +193,9 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
         if (update.title_id == program.title_id && !update.nacp.empty()) {
             raw_control = &update.nacp;
         }
-        display_version = PackageDisplayVersion(update);
+        display_version = update.DisplayVersion();
     } else {
-        display_version = PackageDisplayVersion(program);
+        display_version = program.DisplayVersion();
     }
     nacp_file = BuildNacp(meta, display_version, *raw_control);
     display_publisher = std::move(meta.publisher);

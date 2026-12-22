@@ -20,9 +20,11 @@
 #include <QVBoxLayout>
 #include "common/assert.h"
 #include "common/param_package.h"
+#include "common/settings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
+#include "input_common/drivers/joycon2link.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/main.h"
@@ -108,6 +110,10 @@ QString GetButtonName(Common::Input::ButtonNames button_name) {
         return QObject::tr("Minus");
     case Common::Input::ButtonNames::ButtonHome:
         return QObject::tr("Home");
+    case Common::Input::ButtonNames::ButtonGL:
+        return QObject::tr("GL");
+    case Common::Input::ButtonNames::ButtonGR:
+        return QObject::tr("GR");
     case Common::Input::ButtonNames::ButtonCapture:
         return QObject::tr("Capture");
     case Common::Input::ButtonNames::L1:
@@ -1128,6 +1134,11 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
     if (debug) {
         ui->buttonScreenshot->setEnabled(false);
         ui->buttonHome->setEnabled(false);
+        // Lets a JoyCon2Link Direct Dual device map onto the debug controller's fixed Pro layout.
+        if (Settings::values.enable_joycon2link_direct.GetValue()) {
+            index_controller_type_pairs.emplace_back(ui->comboControllerType->count(),
+                                                     Core::HID::NpadStyleIndex::Fullkey);
+        }
         ui->comboControllerType->addItem(tr("Pro Controller"));
     } else {
         SetConnectableControllers();
@@ -1150,19 +1161,33 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                 hid_core.GetEmulatedController(Core::HID::NpadIdType::Player1);
             auto* emulated_controller_handheld =
                 hid_core.GetEmulatedController(Core::HID::NpadIdType::Handheld);
-            bool is_connected = emulated_controller->IsConnected(true);
+            const bool is_connected = emulated_controller->IsConnected(true);
+            // Direct styles are Player 1. A disconnected P1 widget can still point at
+            // Handheld (index 8). Writing the new style there makes Join, Split and Apply
+            // persist it on Handheld instead of Player 1.
+            const bool direct_player = Settings::values.enable_joycon2link_direct.GetValue() &&
+                                       type != Core::HID::NpadStyleIndex::Handheld;
 
-            emulated_controller_p1->SetNpadStyleIndex(type);
-            emulated_controller_handheld->SetNpadStyleIndex(type);
-            if (is_connected) {
-                if (type == Core::HID::NpadStyleIndex::Handheld) {
-                    emulated_controller_p1->Disconnect();
-                    emulated_controller_handheld->Connect(true);
-                    emulated_controller = emulated_controller_handheld;
-                } else {
+            if (direct_player) {
+                emulated_controller_p1->SetNpadStyleIndex(type);
+                if (is_connected) {
                     emulated_controller_handheld->Disconnect();
                     emulated_controller_p1->Connect(true);
-                    emulated_controller = emulated_controller_p1;
+                }
+                emulated_controller = emulated_controller_p1;
+            } else {
+                emulated_controller_p1->SetNpadStyleIndex(type);
+                emulated_controller_handheld->SetNpadStyleIndex(type);
+                if (is_connected) {
+                    if (type == Core::HID::NpadStyleIndex::Handheld) {
+                        emulated_controller_p1->Disconnect();
+                        emulated_controller_handheld->Connect(true);
+                        emulated_controller = emulated_controller_handheld;
+                    } else {
+                        emulated_controller_handheld->Disconnect();
+                        emulated_controller_p1->Connect(true);
+                        emulated_controller = emulated_controller_p1;
+                    }
                 }
             }
             ui->controllerFrame->SetController(emulated_controller);
@@ -1922,9 +1947,127 @@ void ConfigureInputPlayer::UpdateControllerButtonNames() {
     }
 }
 
+namespace {
+Core::HID::NpadStyleIndex DirectJoyConStyle(int pad) {
+    constexpr std::array styles{Core::HID::NpadStyleIndex::JoyconLeft,
+                               Core::HID::NpadStyleIndex::JoyconRight,
+                               Core::HID::NpadStyleIndex::JoyconDual};
+    return styles.at(static_cast<std::size_t>(pad));
+}
+} // namespace
+
+int ConfigureInputPlayer::DirectJoyConDeviceIndex(int pad) const {
+    const auto it = std::find_if(input_devices.begin(), input_devices.end(),
+                                 [pad](const auto& device) {
+        return device.Get("engine", "") == "joycon2link" && device.Get("pad", -1) == pad;
+    });
+    return it == input_devices.end() ? -1 : static_cast<int>(it - input_devices.begin());
+}
+
+bool ConfigureInputPlayer::CanSelectDirectJoyCon(int pad) const {
+    return DirectJoyConDeviceIndex(pad) >= 0 &&
+           GetIndexFromControllerType(DirectJoyConStyle(pad)) >= 0;
+}
+
+void ConfigureInputPlayer::SelectDirectJoyCon(int pad) {
+    if (CanSelectDirectJoyCon(pad)) {
+        ui->comboDevices->setCurrentIndex(DirectJoyConDeviceIndex(pad));
+        UpdateMappingWithDefaults();
+    }
+}
+
+bool ConfigureInputPlayer::UsesDirectJoyCon() const {
+    const auto devices = emulated_controller->GetMappedDevices();
+    return !devices.empty() && std::all_of(devices.begin(), devices.end(), [](const auto& device) {
+        return device.Get("engine", "") == "joycon2link";
+    });
+}
+
+InputCommon::JoyCon2LinkBindings ConfigureInputPlayer::CurrentBindings() const {
+    InputCommon::JoyCon2LinkBindings bindings;
+    for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+        bindings.buttons[i] = emulated_controller->GetButtonParam(i);
+    }
+    for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+        bindings.sticks[i] = emulated_controller->GetStickParam(i);
+    }
+    for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+        bindings.motions[i] = emulated_controller->GetMotionParam(i);
+    }
+    return bindings;
+}
+
+InputCommon::JoyCon2LinkBindings ConfigureInputPlayer::DirectLayoutDefaults() const {
+    const auto style = emulated_controller->GetNpadStyleIndex(true);
+    const int pad = style == Core::HID::NpadStyleIndex::JoyconLeft    ? 0
+                    : style == Core::HID::NpadStyleIndex::JoyconRight ? 1
+                                                                      : 2;
+    const int index = DirectJoyConDeviceIndex(pad);
+    if (index < 0) {
+        return {};
+    }
+    const auto& device = input_devices[index];
+    return InputCommon::JoyCon2LinkBindingsFromMappings(
+        input_subsystem->GetButtonMappingForDevice(device),
+        input_subsystem->GetAnalogMappingForDevice(device),
+        input_subsystem->GetMotionMappingForDevice(device));
+}
+
+void ConfigureInputPlayer::KeepCustomDirectBindings(
+    const InputCommon::JoyCon2LinkBindings& previous,
+    const InputCommon::JoyCon2LinkBindings& defaults, int hand) {
+    auto bindings = CurrentBindings();
+    InputCommon::KeepCustomJoyCon2LinkBindings(bindings, previous, defaults, hand);
+    for (std::size_t i = 0; i < bindings.buttons.size(); ++i) {
+        emulated_controller->SetButtonParam(i, bindings.buttons[i]);
+    }
+    for (std::size_t i = 0; i < bindings.sticks.size(); ++i) {
+        emulated_controller->SetStickParam(i, bindings.sticks[i]);
+    }
+    for (std::size_t i = 0; i < bindings.motions.size(); ++i) {
+        emulated_controller->SetMotionParam(i, bindings.motions[i]);
+    }
+    UpdateUI();
+}
+
 void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     if (ui->comboDevices->currentIndex() == 0) {
         return;
+    }
+
+    // A copy: changing the controller type below runs signal handlers that may refresh
+    // input_devices.
+    const auto device = input_devices[ui->comboDevices->currentIndex()];
+    if (device.Get("engine", "") == "joycon2link") {
+        const int pad = device.Get("pad", -1);
+        if (pad < 0 || pad > 2) {
+            UpdateUI();
+            return;
+        }
+        int style_index = GetIndexFromControllerType(DirectJoyConStyle(pad));
+        if (pad == 2 && style_index < 0) {
+            style_index = GetIndexFromControllerType(Core::HID::NpadStyleIndex::Fullkey);
+        }
+        if (style_index < 0) {
+            UpdateUI();
+            return;
+        }
+        ui->comboControllerType->setCurrentIndex(style_index);
+        if (player_index == 0) {
+            // The type handler only moves P1 between its Player1 and Handheld controllers
+            // while P1 is connected. If P1 started as Handheld and was disconnected, the
+            // mappings below and a later ConnectPlayer(true) would land on Handheld. Point
+            // P1 at the controller for the Direct style now, connected or not.
+            const auto type = GetControllerTypeFromIndex(style_index);
+            auto* const target = hid_core.GetEmulatedController(
+                type == Core::HID::NpadStyleIndex::Handheld ? Core::HID::NpadIdType::Handheld
+                                                            : Core::HID::NpadIdType::Player1);
+            if (target != emulated_controller) {
+                target->SetNpadStyleIndex(type);
+                emulated_controller = target;
+                ui->controllerFrame->SetController(emulated_controller);
+            }
+        }
     }
 
     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
@@ -1987,7 +2130,6 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     }
 
     // Reset controller bindings
-    const auto& device = input_devices[ui->comboDevices->currentIndex()];
     auto button_mappings = input_subsystem->GetButtonMappingForDevice(device);
     auto analog_mappings = input_subsystem->GetAnalogMappingForDevice(device);
     auto motion_mappings = input_subsystem->GetMotionMappingForDevice(device);

@@ -1,14 +1,16 @@
 name: nightly
 
-# Scheduled checks build only when nx2 moved. Manual runs rebuild nx2 by default.
-# release-binaries builds the packages and replaces the rolling "nightly" pre-release.
+# Scheduled checks run every 4 hours: rebuild when nx2 moved, or once per UTC day even when nx2 is
+# unchanged so each UTC day gets its own fresh nightly pre-release. Manual runs rebuild by default.
+# release-binaries updates today's "nightly" pre-release in place and archives the previous day
+# under nightly-YYYY-MM-DD when the UTC date rolls over.
 on:
   schedule:
     - cron: "41 */4 * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: Build and publish the nx2 nightly even if this commit already built or failed
+        description: Build and publish today's nx2 nightly even if this commit already built or failed today
         type: boolean
         default: true
       dry_run:

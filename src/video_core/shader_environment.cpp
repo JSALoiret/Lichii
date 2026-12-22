@@ -45,6 +45,7 @@
 #include "video_core/shader_cache_v2/cache.h"
 #include "video_core/shader_cache_v2/records.h"
 #include "video_core/shader_environment.h"
+#include "video_core/shader_stage_translation.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/texture.h"
 
@@ -244,6 +245,9 @@ u64 GenericEnvironment::ReadInstruction(u32 address) {
     if (native_source_size) {
         throw Shader::RuntimeError("Lowered native instruction address out of range: {:#x}", address);
     }
+    if (detached_reads_only) {
+        throw DetachedShaderStateRequired{};
+    }
     has_unbound_instructions = true;
     return gpu_memory->Read<u64>(program_base + address);
 }
@@ -268,6 +272,18 @@ bool GenericEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
     if (const auto it = storage_pointer_types.find(key); it != storage_pointer_types.end()) {
         return it->second != 0;
     }
+    if (detached_reads_only) {
+        if (detached_pointers_preclassified && (offset % sizeof(u64)) == 0) {
+            // Read both words from the detached snapshot so cbuf_values matches synchronous
+            // translation and any out-of-range bank or released-snapshot check still fires.
+            (void)ReadCbufValue(index, offset);
+            (void)ReadCbufValue(index, offset + 4);
+            const bool mapped = detached_mapped_pointers.contains(key);
+            storage_pointer_types.emplace(key, static_cast<u8>(mapped));
+            return mapped;
+        }
+        throw DetachedShaderStateRequired{};
+    }
     const u64 address = u64{ReadCbufValue(index, offset)} |
                         (u64{ReadCbufValue(index, offset + 4)} << 32);
     const bool mapped = address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
@@ -280,6 +296,15 @@ bool GenericEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offse
     const u64 key = MakeIndirectCbufKey(index, offset, indirect);
     if (const auto it = storage_pointer_types.find(key); it != storage_pointer_types.end()) {
         return it->second != 0;
+    }
+    if (detached_reads_only) {
+        if (detached_pointers_preclassified && (offset % sizeof(u64)) == 0) {
+            if (!IsCbufStorageBufferPointer(index, offset)) {
+                storage_pointer_types.emplace(key, u8{0});
+                return false;
+            }
+        }
+        throw DetachedShaderStateRequired{};
     }
     bool mapped = false;
     if (IsCbufStorageBufferPointer(index, offset)) {
@@ -485,11 +510,16 @@ std::optional<u64> GenericEnvironment::TryFindSize() {
 
 Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, u32 tic_limit,
                                                              bool via_header_index, u32 raw) {
+    if (detached_reads_only && !detached_tex_pool) {
+        throw DetachedShaderStateRequired{};
+    }
     const auto handle{Tegra::Texture::TexturePair(raw, via_header_index)};
-    const u32 index{Tegra::Texture::TextureHeaderIndex(
-        handle.first, tic_limit,
-        Tegra::Texture::UsesHeaderByteOffsetHandles(gpu_memory->UsesNativeTiling(),
-                                                   Settings::GetCurrentProgramID()))};
+    const bool use_byte_offset_handles =
+        detached_tex_pool ? detached_uses_header_byte_offset_handles
+                          : Tegra::Texture::UsesHeaderByteOffsetHandles(
+                                gpu_memory->UsesNativeTiling(), Settings::GetCurrentProgramID());
+    const u32 index{
+        Tegra::Texture::TextureHeaderIndex(handle.first, tic_limit, use_byte_offset_handles)};
     Tegra::Texture::TICEntry entry;
     const auto null_2d_texture = [&entry] {
         entry.raw.fill(0);
@@ -516,7 +546,16 @@ Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, 
         return entry;
     }
     const GPUVAddr descriptor_addr{tic_addr + index * sizeof(Tegra::Texture::TICEntry)};
-    if (texture_pool_flushed) {
+    bool descriptor_mapped = true;
+    if (detached_tex_pool) {
+        const size_t offset = static_cast<size_t>(index) * sizeof(Tegra::Texture::TICEntry);
+        if (offset + sizeof(entry) <= detached_tex_pool->size()) {
+            std::memcpy(&entry, detached_tex_pool->data() + offset, sizeof(entry));
+        } else {
+            null_2d_texture();
+            return entry;
+        }
+    } else if (texture_pool_flushed) {
         gpu_memory->ReadBlockUnsafe(descriptor_addr, &entry, sizeof(entry));
     } else {
         gpu_memory->ReadBlock(descriptor_addr, &entry, sizeof(entry));
@@ -540,16 +579,19 @@ Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, 
         std::getenv("EDEN_NX2_RENDER_TRACE")) {
         static std::atomic<u32> traces{};
         if (traces.fetch_add(1, std::memory_order_relaxed) < 64) {
+            if (!detached_tex_pool) {
+                descriptor_mapped = gpu_memory->IsFullyMappedRange(descriptor_addr, sizeof(entry));
+            }
             LOG_WARNING(HW_GPU,
                         "Zero-format shader TIC: program={:#x} stage={} handle={:#x} "
                         "index={} limit={} descriptor={:#x} mapped={} image={:#x} "
                         "size={}x{}x{} header={} type={} raw={:016x}/{:016x}/{:016x}/{:016x}",
                         program_base, static_cast<u32>(stage), raw, index, tic_limit,
-                        descriptor_addr, gpu_memory->IsFullyMappedRange(descriptor_addr, sizeof(entry)),
-                        entry.Address(), entry.Width(), entry.Height(), entry.Depth(),
+                        descriptor_addr, descriptor_mapped, entry.Address(), entry.Width(),
+                        entry.Height(), entry.Depth(),
                         static_cast<u32>(entry.header_version.Value()),
-                        static_cast<u32>(entry.texture_type.Value()),
-                        entry.raw[0], entry.raw[1], entry.raw[2], entry.raw[3]);
+                        static_cast<u32>(entry.texture_type.Value()), entry.raw[0], entry.raw[1],
+                        entry.raw[2], entry.raw[3]);
         }
     }
     return entry;
@@ -1017,12 +1059,185 @@ GraphicsEnvironment::GraphicsEnvironment(Tegra::Engines::Maxwell3D& maxwell3d_,
     const u64 local_size{sph.LocalMemorySize()};
     ASSERT(local_size <= (std::numeric_limits<u32>::max)());
     local_memory_size = static_cast<u32>(local_size) + sph.common3.shader_local_memory_crs_size;
+    viewport_transform_state = regs.viewport_scale_offset_enabled;
+    via_header_index = regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding;
+    tex_header_address = regs.tex_header.Address();
+    tex_header_limit = regs.tex_header.limit;
     is_proprietary_driver = maxwell3d->GetNativeMacroEngine().native_turing || texture_bound == 2;
     has_hle_engine_state =
         maxwell3d->engine_state == Tegra::Engines::Maxwell3D::EngineHint::OnHLEMacro;
 }
 
+bool GraphicsEnvironment::DetachFromLiveState(
+    std::shared_ptr<const std::vector<u8>> tex_pool_snapshot) {
+    if (is_detached) {
+        return true;
+    }
+    if (maxwell3d == nullptr) {
+        return false;
+    }
+    const auto& regs{maxwell3d->regs};
+    const auto& stage_cbufs{maxwell3d->state.shader_stages[stage_index].const_buffers};
+    size_t total_cbuf_bytes = 0;
+    for (const auto& src : stage_cbufs) {
+        if (!src.enabled || src.size == 0) {
+            continue;
+        }
+        if (src.size > Tegra::Engines::Maxwell3D::Regs::MaxConstBufferSize) {
+            return false;
+        }
+        total_cbuf_bytes += src.size;
+    }
+
+    const GPUVAddr header_address = regs.tex_header.Address();
+    const u32 header_limit = regs.tex_header.limit;
+    if (!tex_pool_snapshot) {
+        const u64 pool_bytes = VideoCommon::TexturePoolBytes(header_limit);
+        const std::optional<u64> pool_last =
+            VideoCommon::TexturePoolLastAddress(header_address, header_limit);
+        if (!VideoCommon::CanFlushTexturePool(header_limit) || !pool_last ||
+            !gpu_memory->IsWithinGPUAddressRange(*pool_last)) {
+            return false;
+        }
+        gpu_memory->FlushRegion(header_address, pool_bytes);
+        auto snapshot = std::make_shared<std::vector<u8>>(pool_bytes);
+        gpu_memory->ReadBlockUnsafe(header_address, snapshot->data(), pool_bytes);
+        tex_pool_snapshot = std::move(snapshot);
+    }
+
+    viewport_transform_state = regs.viewport_scale_offset_enabled;
+    via_header_index = regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding;
+    tex_header_address = header_address;
+    tex_header_limit = header_limit;
+    if (has_hle_engine_state) {
+        detached_replace_table = maxwell3d->replace_table;
+    }
+    detached_root_tables = maxwell3d->root_tables;
+    SetDetachedTexturePool(
+        std::move(tex_pool_snapshot),
+        Tegra::Texture::UsesHeaderByteOffsetHandles(gpu_memory->UsesNativeTiling(),
+                                                    Settings::GetCurrentProgramID()));
+
+    detached_cbuf_data.resize(total_cbuf_bytes);
+    size_t cursor = 0;
+    for (size_t index = 0; index < stage_cbufs.size(); ++index) {
+        const auto& src{stage_cbufs[index]};
+        auto& dst{detached_cbufs[index]};
+        dst.address = src.address;
+        dst.size = src.size;
+        dst.enabled = src.enabled;
+        dst.offset = 0;
+        if (src.enabled && src.size > 0) {
+            dst.offset = static_cast<u32>(cursor);
+            // Match the synchronous Read<u32> path, which reads guest memory without flushing
+            // unrelated GPU-written constant buffers.
+            gpu_memory->ReadBlockUnsafe(dst.address, detached_cbuf_data.data() + cursor, dst.size);
+            cursor += dst.size;
+        }
+    }
+    if (IsNativeProgram()) {
+        detached_mapped_pointers.clear();
+        for (size_t index = 0; index < detached_cbufs.size(); ++index) {
+            const auto& dst{detached_cbufs[index]};
+            if (dst.enabled && dst.size >= sizeof(u32)) {
+                for (u32 offset = 0; offset + sizeof(u64) <= dst.size; offset += sizeof(u64)) {
+                    u64 address{};
+                    std::memcpy(&address, detached_cbuf_data.data() + dst.offset + offset,
+                                sizeof(address));
+                    if (address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+                        gpu_memory->IsFullyMappedRange(address, 1)) {
+                        detached_mapped_pointers.insert(
+                            MakeCbufKey(static_cast<u32>(index), offset));
+                    }
+                }
+                const u32 tail_offset =
+                    static_cast<u32>((dst.size / sizeof(u64)) * sizeof(u64));
+                if (dst.size - tail_offset == sizeof(u32)) {
+                    u32 low_word{};
+                    std::memcpy(&low_word, detached_cbuf_data.data() + dst.offset + tail_offset,
+                                sizeof(low_word));
+                    const u64 address = u64{low_word};
+                    if (address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+                        gpu_memory->IsFullyMappedRange(address, 1)) {
+                        detached_mapped_pointers.insert(
+                            MakeCbufKey(static_cast<u32>(index), tail_offset));
+                    }
+                }
+            }
+        }
+        if (!detached_cbufs[17].enabled && detached_root_tables.loaded) {
+            for (u32 table = 0; table < detached_root_tables.tables.size(); ++table) {
+                const auto& words = detached_root_tables.tables[table];
+                for (u32 word = 0; word + 1 < words.size(); word += 2) {
+                    const u64 address =
+                        u64{words[word]} | (u64{words[word + 1]} << 32);
+                    if (address != 0 && gpu_memory->IsWithinGPUAddressRange(address) &&
+                        gpu_memory->IsFullyMappedRange(address, 1)) {
+                        detached_mapped_pointers.insert(
+                            MakeCbufKey(17U, table * 256U + word * 4U));
+                    }
+                }
+            }
+        }
+        detached_pointers_preclassified = true;
+    }
+    is_detached = true;
+    detached_reads_only = true;
+    detached_snapshots_released = false;
+    maxwell3d = nullptr;
+    return true;
+}
+
+void GraphicsEnvironment::ReleaseDetachedSnapshots() {
+    detached_tex_pool.reset();
+    std::vector<u8>{}.swap(detached_cbuf_data);
+    detached_mapped_pointers.clear();
+    detached_pointers_preclassified = false;
+    detached_snapshots_released = true;
+}
+
 u32 GraphicsEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
+    const u64 key{MakeCbufKey(cbuf_index, cbuf_offset)};
+    if (const auto it = cbuf_values.find(key); it != cbuf_values.end()) {
+        return it->second;
+    }
+    if (is_detached) {
+        if (cbuf_index >= detached_cbufs.size()) {
+            throw Shader::RuntimeError("Graphics program reads constant buffer {}", cbuf_index);
+        }
+        const auto& cbuf{detached_cbufs[cbuf_index]};
+        if (cbuf_index == 17 && !cbuf.enabled) {
+            if (detached_snapshots_released) {
+                throw DetachedShaderStateRequired{};
+            }
+            if (detached_root_tables.loaded) {
+                const auto& words{detached_root_tables.tables};
+                if (cbuf_offset % 4 == 0 && cbuf_offset < sizeof(words)) {
+                    const u32 value{words[cbuf_offset / 256][(cbuf_offset % 256) / 4]};
+                    cbuf_values.emplace(key, value);
+                    return value;
+                }
+                throw Shader::RuntimeError("Root table {} offset {:#x} is outside the root tables",
+                                           cbuf_offset / 256, cbuf_offset % 256);
+            }
+            if (cbuf_offset >= 256) {
+                throw Shader::RuntimeError(
+                    "Root table {} offset {:#x} is read before any root table was loaded",
+                    cbuf_offset / 256, cbuf_offset % 256);
+            }
+        }
+        ASSERT(cbuf.enabled);
+        u32 value{};
+        if (cbuf_offset < cbuf.size) {
+            if (cbuf.size - cbuf_offset < sizeof(u32) ||
+                cbuf.offset + cbuf_offset + sizeof(u32) > detached_cbuf_data.size()) {
+                throw DetachedShaderStateRequired{};
+            }
+            std::memcpy(&value, detached_cbuf_data.data() + cbuf.offset + cbuf_offset, sizeof(u32));
+        }
+        cbuf_values.emplace(key, value);
+        return value;
+    }
     const auto& cbufs{maxwell3d->state.shader_stages[stage_index].const_buffers};
     if (cbuf_index >= cbufs.size()) {
         throw Shader::RuntimeError("Graphics program reads constant buffer {}", cbuf_index);
@@ -1038,7 +1253,7 @@ u32 GraphicsEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
             const auto& words{maxwell3d->root_tables.tables};
             if (cbuf_offset % 4 == 0 && cbuf_offset < sizeof(words)) {
                 const u32 value{words[cbuf_offset / 256][(cbuf_offset % 256) / 4]};
-                cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), value);
+                cbuf_values.emplace(key, value);
                 return value;
             }
             throw Shader::RuntimeError("Root table {} offset {:#x} is outside the root tables",
@@ -1056,7 +1271,7 @@ u32 GraphicsEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     if (cbuf_offset < cbuf.size) {
         value = gpu_memory->Read<u32>(cbuf.address + cbuf_offset);
     }
-    cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), value);
+    cbuf_values.emplace(key, value);
     return value;
 }
 
@@ -1066,8 +1281,9 @@ std::optional<Shader::ReplaceConstant> GraphicsEnvironment::GetReplaceConstBuffe
         return std::nullopt;
     }
     const u64 key = (static_cast<u64>(bank) << 32) | static_cast<u64>(offset);
-    auto it = maxwell3d->replace_table.find(key);
-    if (it == maxwell3d->replace_table.end()) {
+    const auto& table{is_detached ? detached_replace_table : maxwell3d->replace_table};
+    auto it = table.find(key);
+    if (it == table.end()) {
         return std::nullopt;
     }
     const auto converted_value = [](Tegra::Engines::Maxwell3D::HLEReplacementAttributeType name) {
@@ -1087,20 +1303,26 @@ std::optional<Shader::ReplaceConstant> GraphicsEnvironment::GetReplaceConstBuffe
 }
 
 Shader::TextureType GraphicsEnvironment::ReadTextureType(u32 handle) {
-    const auto& regs{maxwell3d->regs};
-    const bool via_header_index{regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding};
-    auto entry =
-        ReadTextureInfo(regs.tex_header.Address(), regs.tex_header.limit, via_header_index, handle);
+    if (!is_detached && maxwell3d != nullptr) {
+        const auto& regs{maxwell3d->regs};
+        via_header_index = regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding;
+        tex_header_address = regs.tex_header.Address();
+        tex_header_limit = regs.tex_header.limit;
+    }
+    auto entry = ReadTextureInfo(tex_header_address, tex_header_limit, via_header_index, handle);
     const Shader::TextureType result{ConvertTextureType(entry)};
     texture_types.emplace(handle, result);
     return result;
 }
 
 Shader::TexturePixelFormat GraphicsEnvironment::ReadTexturePixelFormat(u32 handle) {
-    const auto& regs{maxwell3d->regs};
-    const bool via_header_index{regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding};
-    auto entry =
-        ReadTextureInfo(regs.tex_header.Address(), regs.tex_header.limit, via_header_index, handle);
+    if (!is_detached && maxwell3d != nullptr) {
+        const auto& regs{maxwell3d->regs};
+        via_header_index = regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding;
+        tex_header_address = regs.tex_header.Address();
+        tex_header_limit = regs.tex_header.limit;
+    }
+    auto entry = ReadTextureInfo(tex_header_address, tex_header_limit, via_header_index, handle);
     const Shader::TexturePixelFormat result(ConvertTexturePixelFormat(entry));
     texture_pixel_formats.emplace(handle, result);
     return result;
@@ -1112,8 +1334,9 @@ bool GraphicsEnvironment::IsTexturePixelFormatInteger(u32 handle) {
 }
 
 u32 GraphicsEnvironment::ReadViewportTransformState() {
-    const auto& regs{maxwell3d->regs};
-    viewport_transform_state = regs.viewport_scale_offset_enabled;
+    if (!is_detached && maxwell3d != nullptr) {
+        viewport_transform_state = maxwell3d->regs.viewport_scale_offset_enabled;
+    }
     return viewport_transform_state;
 }
 

@@ -248,6 +248,7 @@ std::optional<NroLayout> ValidateNroLayout(std::span<const u8> data, std::string
         layout.segments[2] = {file_image_size, bss_size};
     }
     layout.file_size = file_size;
+    layout.text_size = header.segments[0].size;
     layout.image_size = image_size;
     return layout;
 }
@@ -387,7 +388,8 @@ static bool LoadNroImpl(Core::System& system, Kernel::KProcess& process,
 
     // Load codeset for current process
     codeset.memory = std::move(program_image);
-    process.LoadModule(system.Kernel(), std::move(codeset), process.GetEntryPoint());
+    process.LoadModule(system.Kernel(), std::move(codeset), process.GetEntryPoint(), "nro",
+                       layout->text_size);
     if (!argv_string.empty()) {
         constexpr u32 kEntryEndOfList = 0;
         constexpr u32 kEntryMainThreadHandle = 1;

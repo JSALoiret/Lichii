@@ -227,10 +227,103 @@ enum MetaType : u16 {
     MetaDisplayVersion = 0x0004,
     MetaTitleName = 0x0005,
     MetaPublisher = 0x0006,
+    MetaBuildId = 0x0007,
     MetaSourceDump = 0x0008,
     MetaLocalizedTitles = 0x0009,
     MetaLocalizedIcons = 0x000A,
 };
+
+bool IsIcon(std::string_view data) {
+    return data.starts_with("\xFF\xD8") || data.starts_with("\x89PNG") ||
+           (data.starts_with("RIFF") && data.size() >= 12 && data.substr(8, 4) == "WEBP");
+}
+
+bool IsNpdm(std::string_view data) {
+    if (data.size() < 0x80 || !data.starts_with("META")) {
+        return false;
+    }
+    u32_le aci_offset;
+    std::memcpy(&aci_offset, data.data() + 0x70, sizeof(aci_offset));
+    return aci_offset <= data.size() - 4 && data.substr(aci_offset, 4) == "ACI0";
+}
+
+bool IsNacp(std::string_view data) {
+    return data.size() == sizeof(RawNACP) && !IsIcon(data) && !IsNpdm(data);
+}
+
+} // namespace
+
+std::string NupContainer::PackageInfo::DisplayVersion() const {
+    if (!display_version.empty()) {
+        return display_version;
+    }
+    constexpr auto offset = offsetof(RawNACP, version_string);
+    constexpr auto size = sizeof(RawNACP::version_string);
+    if (nacp.size() >= offset + size) {
+        auto label = Common::StringFromFixedZeroTerminatedBuffer(
+            reinterpret_cast<const char*>(nacp.data() + offset), size);
+        if (!label.empty()) {
+            return label;
+        }
+    }
+    if (version == 0) {
+        return {};
+    }
+    return fmt::format("{}.{}.{}", version >> 16, (version >> 8) & 0xFF, version & 0xFF);
+}
+
+u16 NupContainer::MetadataTag(u16 stored, std::span<const u8> value, MetadataLayout layout) {
+    if (layout == MetadataLayout::Standard || stored >= MetaLocalizedIcons ||
+        (layout == MetadataLayout::ShiftedWithStandardControl && stored == MetaNacp &&
+         IsNacp({reinterpret_cast<const char*>(value.data()), value.size()}))) {
+        return stored;
+    }
+    return stored + 1;
+}
+
+NupContainer::MetadataLayout NupContainer::DetectMetadataLayout(std::span<const u8> block) {
+    std::array<std::string_view, MetaBuildId + 1> fields{};
+    bool standard_control = false;
+    while (block.size() >= TlvHeaderSize) {
+        TlvHeader header;
+        std::memcpy(&header, block.data(), sizeof(header));
+        block = block.subspan(TlvHeaderSize);
+        if (header.size > block.size()) {
+            return MetadataLayout::Standard;
+        }
+        const std::string_view payload{reinterpret_cast<const char*>(block.data()), header.size};
+        if (header.type < fields.size()) {
+            fields[header.type] = payload;
+        }
+        if (header.type == MetaNacp && IsNacp(payload)) {
+            standard_control = true;
+        }
+        block = block.subspan(header.size);
+    }
+
+    const bool shifted_npdm = fields[0].starts_with("META");
+    const auto source = fields[MetaBuildId];
+    const bool shifted_source = source.size() != 32 && !source.empty() &&
+                                source.find('\0') == std::string_view::npos &&
+                                Common::IsValidUTF8(source);
+    if (IsNacp(fields[MetaNpdm])) {
+        return MetadataLayout::Shifted;
+    }
+    if (standard_control) {
+        if (shifted_npdm && fields[0].size() >= 0x80 && (shifted_source || IsNpdm(fields[0])) &&
+            fields[MetaPublisher].size() == 32 && fields[MetaNpdm].empty() &&
+            !IsIcon(fields[MetaIcon])) {
+            return MetadataLayout::ShiftedWithStandardControl;
+        }
+        return MetadataLayout::Standard;
+    }
+    if (IsIcon(fields[MetaNacp]) != IsIcon(fields[MetaIcon])) {
+        return IsIcon(fields[MetaNacp]) ? MetadataLayout::Shifted : MetadataLayout::Standard;
+    }
+    return shifted_npdm || shifted_source ? MetadataLayout::Shifted : MetadataLayout::Standard;
+}
+
+namespace {
 
 bool Sha256(const u8* data, std::size_t size, std::array<u8, 0x20>& out) {
     unsigned int length = 0;
@@ -994,6 +1087,7 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
     if (block.size() != package.meta_size) {
         return false;
     }
+    const auto layout = DetectMetadataLayout(block);
     std::size_t pos = 0;
     while (pos + TlvHeaderSize <= block.size()) {
         TlvHeader header{};
@@ -1004,6 +1098,7 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
         }
         const u8* payload = block.data() + pos;
         pos += header.size;
+        header.type = MetadataTag(header.type, {payload, header.size}, layout);
         switch (header.type) {
         case MetaNpdm:
             package.npdm.assign(payload, payload + header.size);
@@ -1021,6 +1116,11 @@ bool NupContainer::ParseMeta(PackageInfo& package) {
             break;
         case MetaPublisher:
             package.publisher = std::string(reinterpret_cast<const char*>(payload), header.size);
+            break;
+        case MetaBuildId:
+            if (layout != MetadataLayout::Standard && header.size == 32) {
+                std::memcpy(package.legacy_build_id.emplace().data(), payload, header.size);
+            }
             break;
         case MetaSourceDump:
             package.source_dump = std::string(reinterpret_cast<const char*>(payload), header.size);

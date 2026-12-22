@@ -1082,6 +1082,10 @@ void ConfigurePerGame::BuildSettings() {
           {row("cpu_backend", tr("Backend"), tr("Hypervisor requires multicore.")),
            row("cpu_accuracy", tr("Accuracy")),
            row("cpu_ticks", tr("Custom CPU ticks"), tr("77–65535")),
+#ifdef ARCHITECTURE_x86_64
+           row("static_cpu", tr("Compile CPU code at startup"),
+               tr("For 64-bit games with shared multicore Dynarmic. Uses more time and memory at startup.")),
+#endif
            row("yield_backoff", tr("Back off spinning threads"),
                tr("Gives the host CPU core away when a guest thread spins on empty yields"))}}},
         global_only);

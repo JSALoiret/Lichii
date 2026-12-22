@@ -308,6 +308,10 @@ enum class ButtonNames {
     ButtonForward,
     ButtonTask,
     ButtonExtra,
+
+    // Joy-Con 2 charging grip
+    ButtonGL,
+    ButtonGR,
 };
 
 // Callback data consisting of an input type and the equivalent data status
@@ -389,6 +393,13 @@ public:
     // True when the device smooths vibrations itself and takes every update without a rate limit
     virtual bool IsVibrationStreamed() {
         return false;
+    }
+
+    // False when the device dropped the vibration it was last given on this side (for example a
+    // driver that forgets it when vibration is turned off), so an identical request must be sent
+    // again
+    virtual bool HoldsVibration([[maybe_unused]] VibrationSide side) {
+        return true;
     }
 
     virtual DriverResult SetPollingMode([[maybe_unused]] PollingMode polling_mode) {

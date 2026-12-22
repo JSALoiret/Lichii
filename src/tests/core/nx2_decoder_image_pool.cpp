@@ -75,6 +75,70 @@ TEST_CASE("Memory ids are taken without wrapping", "[nx2_gsv]") {
     CHECK(objects.next_memory == 0xFFFFFFFF);
 }
 
+TEST_CASE("GameChat can map a camera image twice without colliding", "[nx2_gsv]") {
+    using Objects = Service::Nx2NativeObjects;
+    Objects objects;
+    const auto preference = Preference(1, 960, 540);
+    auto& image = objects.images[4];
+    image.size = Service::Nx2CalculateImageLayout(preference.data()).size;
+    image.decoder_mutex = std::make_shared<std::mutex>();
+    CHECK(objects.IsOtherImage(4));
+    CHECK(image.size == 0x258000);
+    CHECK(image.size * 3 == 0x708000);
+    constexpr u64 Address = 0x2200003000;
+    const auto first = objects.ReserveImageMapping(image, Address, Objects::Backing::None);
+    const auto second = objects.ReserveImageMapping(image, Address, Objects::Backing::Identity);
+    REQUIRE(first);
+    REQUIRE(second);
+    CHECK(first->address == Address);
+    CHECK(first->map);
+    CHECK(second->address >= first->address + image.size);
+    CHECK(second->map);
+    CHECK(image.owns_backing);
+    CHECK(image.primary == Objects::Image::Primary::Owned);
+    REQUIRE(image.alias_gpu_vas.size() == 1);
+    CHECK(image.alias_gpu_vas.front() == second->address);
+
+    auto& decoder = objects.images[7];
+    decoder.decoder = true;
+    decoder.size = image.size;
+    REQUIRE(objects.ReserveImageMapping(decoder, Address + 3 * image.size, Objects::Backing::None));
+    const auto alias =
+        objects.ReserveImageMapping(decoder, Address + 3 * image.size, Objects::Backing::Identity);
+    REQUIRE(alias);
+    CHECK(alias->address >= second->address + image.size);
+    objects.next_alias_va = Tegra::Nx2GpuVaEnd - 0x10000;
+    CHECK_FALSE(objects.ReserveImageMapping(image, Address, Objects::Backing::Identity));
+    CHECK(image.alias_gpu_vas.size() == 1);
+    objects.ReleaseAliases(1);
+    CHECK(objects.next_alias_va > alias->address);
+    objects.ReleaseAliases(1);
+    CHECK(objects.next_alias_va == second->address);
+}
+
+TEST_CASE("Camera mappings leave a parent allocation in place", "[nx2_gsv]") {
+    using Objects = Service::Nx2NativeObjects;
+    Objects objects;
+    auto& image = objects.images[4];
+    image.size = 0x258000;
+    constexpr u64 Address = 0x2200003000;
+    SECTION("already mapped at its CPU address") {
+        const auto first = objects.ReserveImageMapping(image, Address, Objects::Backing::Identity);
+        REQUIRE(first);
+        CHECK_FALSE(first->map);
+        CHECK(first->address == Address);
+        CHECK(image.primary == Objects::Image::Primary::Borrowed);
+    }
+    SECTION("backed only at a different GPU address") {
+        const auto first = objects.ReserveImageMapping(image, Address, Objects::Backing::Other);
+        REQUIRE(first);
+        CHECK(first->map);
+        CHECK(first->address != Address);
+        CHECK(image.primary == Objects::Image::Primary::None);
+    }
+    CHECK_FALSE(image.owns_backing);
+}
+
 TEST_CASE("Only an existing image of another kind is refused decoded frames", "[nx2_gsv]") {
     Service::Nx2NativeObjects objects;
     auto& decoder = objects.images[1];

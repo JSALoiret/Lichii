@@ -35,6 +35,7 @@ struct NroLayout {
     /// .text, .rodata and .data, page aligned and in order; .data runs to the end of the image,
     /// over .bss. An empty segment has size 0; an empty .data's segment is .bss alone.
     std::array<Segment, 3> segments;
+    u32 text_size;
     /// How many bytes of the file the image holds: the NRO's size from its header.
     u64 file_size;
     /// The image: the file's part page aligned, then .bss. At most 4 GiB.

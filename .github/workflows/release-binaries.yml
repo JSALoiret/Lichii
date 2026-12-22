@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       nightly:
-        description: Build for the nightly channel; with publish_release, replace the rolling nightly pre-release (nx2 only)
+        description: Build for the nightly channel; with publish_release, update today's nightly pre-release or roll over on a new UTC day (nx2 only)
         type: boolean
         default: false
   push:
@@ -1152,19 +1152,23 @@ jobs:
           codesign --verify --deep --strict "$app"
           # Build the zip and dmg in parallel.
           dmgdir=$(mktemp -d)
+          trap 'rm -rf "$dmgdir"' EXIT
           ditto -c -k --keepParent "$app" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" &
           zip_pid=$!
           ditto "$app" "$dmgdir/lichii.app"
           ln -s /Applications "$dmgdir/Applications"
-          hdiutil create -volname "Lichii" -srcfolder "$dmgdir" -ov -format UDZO \
+          tools/ci/create-dmg.sh "Lichii" "$dmgdir" \
             "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg" &
           dmg_pid=$!
           zip_status=0
           dmg_status=0
           wait "$zip_pid" || zip_status=$?
           wait "$dmg_pid" || dmg_status=$?
-          if [ "$zip_status" -ne 0 ] || [ "$dmg_status" -ne 0 ]; then
-            exit 1
+          if [ "$zip_status" -ne 0 ]; then
+            exit "$zip_status"
+          fi
+          if [ "$dmg_status" -ne 0 ]; then
+            exit "$dmg_status"
           fi
           ls -la "lichii-${GITHUB_SHA}-${{ matrix.platform }}.zip" "lichii-${GITHUB_SHA}-${{ matrix.platform }}.dmg"
 
@@ -1216,8 +1220,9 @@ jobs:
 
   # Publishes every binary as a GitHub pre-release once every platform built: on pushes to
   # nx2-experimental, and on manual runs unless "Publish the binaries as a GitHub release" is
-  # unticked. A nightly run replaces the files and notes of the rolling "nightly" pre-release
-  # instead, and never makes a build-N tag or release.
+  # unticked. A nightly run updates today's "nightly" pre-release in place, or archives the
+  # previous UTC day under nightly-YYYY-MM-DD and publishes a new daily "nightly" pre-release, and
+  # never makes a build-N tag or release.
   release:
     name: Publish release
     needs: [prepare-release, build]
@@ -1277,9 +1282,14 @@ jobs:
           set -euo pipefail
           if [ "$NIGHTLY" = true ]; then
             tag=nightly
-            intro="Nightly build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}${BUILT:+, built $BUILT}.
+            if [[ -z "$BUILT" && "$GITHUB_RUN_ATTEMPT" -gt 1 ]]; then
+              echo "::error::The build time of this rerun is unknown; start a new nightly run."
+              exit 1
+            fi
+            built="${BUILT:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+            intro="Nightly build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}, built ${built}.
 
-          **Untested.** A nightly can break games or settings. It is replaced whenever \`${GITHUB_REF_NAME}\` changes (checked every 4 hours); the numbered build-N releases are the stable channel. In Lichii, **Settings › General › General › Updates › Update channel** picks Stable or Nightly."
+          **Untested.** A nightly can break games or settings. Today's \`nightly\` release updates in place when \`${GITHUB_REF_NAME}\` changes (checked every 4 hours), and each UTC day publishes a new daily release while archiving the previous day under \`nightly-YYYY-MM-DD\`. The numbered build-N releases are the stable channel. In Lichii, **Settings › General › General › Updates › Update channel** picks Stable or Nightly."
           else
             tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/build-${GITHUB_RUN_NUMBER}" --jq '.object.sha')
             if [ "$tag_sha" != "$GITHUB_SHA" ]; then

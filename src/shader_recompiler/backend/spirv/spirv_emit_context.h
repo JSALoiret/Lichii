@@ -400,6 +400,7 @@ public:
         Id write_u32x4{};
         std::array<Id, static_cast<size_t>(GlobalAtomic::Count)> atomics{};
         Id compare_exchange_u32{};
+        Id write_u16{};
     };
     /// The first routes among every bound storage buffer, the others among
     /// IR::Program::global_memory_routes

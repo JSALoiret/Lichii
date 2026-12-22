@@ -1648,6 +1648,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     // What each route's accesses use: loads and stores of 32, 64 and 128 bits, and atomics
     struct Uses {
         std::array<bool, 3> accesses{};
+        bool write_u16{};
         std::array<bool, static_cast<size_t>(Count)> atomics{};
         bool compare_exchange{};
     };
@@ -1657,6 +1658,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             const auto route{global_memory_route.find(&inst)};
             Uses& use{uses[route == global_memory_route.end() ? 0 : route->second + 1]};
             switch (inst.GetOpcode()) {
+            case IR::Opcode::WriteGlobalU16:
+                use.write_u16 = true;
+                break;
             case IR::Opcode::LoadGlobal32:
             case IR::Opcode::WriteGlobal32:
                 use.accesses[0] = true;
@@ -1743,7 +1747,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         OpFunctionEnd();
         return func_id;
     }};
-    const bool routes_atomics{
+    const bool has_routable_buffer{
         std::ranges::any_of(info.storage_buffers_descriptors, [&](const auto& descriptor) {
             return info.native_global_bounds || UsesNvnStorageDescriptor(info, descriptor);
         })};
@@ -1776,6 +1780,10 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                                OpCompositeExtract(U32[1], base_words, 1U)));
             OpFunctionEnd();
         }
+        if (use.write_u16 && has_routable_buffer && profile.support_int16 &&
+            profile.support_storage_buffer_16bit && profile.support_descriptor_aliasing) {
+            functions->write_u16 = define_write(&StorageDefinitions::U16, storage_types.U16, U16, 1);
+        }
         if (all || use.accesses[0] || words) {
             std::tie(functions->load_u32, functions->write_u32) =
                 define(&StorageDefinitions::U32, storage_types.U32, U32[1], sizeof(u32));
@@ -1788,7 +1796,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             std::tie(functions->load_u32x4, functions->write_u32x4) =
                 define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
         }
-        if (!routes_atomics) {
+        if (!has_routable_buffer) {
             continue;
         }
         for (size_t index = 0; index < use.atomics.size(); ++index) {

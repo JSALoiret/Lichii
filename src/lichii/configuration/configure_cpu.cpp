@@ -76,6 +76,9 @@ void ConfigureCpu::Setup(const ConfigurationShared::Builder& builder) {
             backend_layout->addWidget(widget);
             backend_combobox = widget->combobox;
         } else if (setting->Id() == Settings::values.cpu_ticks.Id() ||
+#ifdef ARCHITECTURE_x86_64
+                   setting->Id() == Settings::values.static_cpu.Id() ||
+#endif
                    setting->Id() == Settings::values.yield_backoff.Id()) {
             ui->general_layout->addWidget(widget);
         } else {

@@ -106,6 +106,11 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, cpu_ticks, tr("Custom CPU Ticks"),
            tr("Set a custom value of CPU ticks. Higher values can increase performance, but may "
               "cause deadlocks. A range of 77-21000 is recommended."));
+#ifdef ARCHITECTURE_x86_64
+    INSERT(Settings, static_cpu, tr("Compile CPU code at startup"),
+           tr("Compile parts of 64-bit games before they run. Requires the shared multicore "
+              "Dynarmic cache. Increases startup time and memory use."));
+#endif
     INSERT(Settings, yield_backoff, tr("Back off spinning threads"),
            tr("When a game thread keeps yielding with nothing else to run, briefly gives its "
               "host CPU core away instead of spinning.\nSaves CPU time and power, but on hosts "

@@ -20,8 +20,12 @@
 #ifdef Q_OS_WIN
 #include <QtMath>
 #include <qt_windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "Dwmapi.lib")
+#endif
 #endif
 
 #include "lichii/game/search_field.h"
@@ -288,6 +292,29 @@ void SyncClientGeometry(QWidget& window) {
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
+// Undocumented messages Windows sends a captioned window to paint its themed caption and frame.
+constexpr UINT NcUahDrawCaption = 0x00AE;
+constexpr UINT NcUahDrawFrame = 0x00AF;
+
+// On Windows 10 (where NativeWindowCorners applies a window region that disables DWM non-client
+// rendering) or whenever DWM non-client rendering is off, DefWindowProc(WM_NCPAINT) paints classic
+// caption buttons and a 1 px caption-bottom line into the window DC over the client area. On
+// Windows 11 with DWM composing the frame normally, leaving WM_NCPAINT to DefWindowProc keeps
+// DWM's rounded border and drop shadow intact.
+bool SuppressNonClientPaint(HWND hwnd) {
+    if (!SystemRoundsWindows()) {
+        return true;
+    }
+    BOOL nc_rendering = FALSE;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED, &nc_rendering,
+                                     sizeof(nc_rendering))) ||
+        !nc_rendering) {
+        return true;
+    }
+    RECT rgn_box{};
+    return GetWindowRgnBox(hwnd, &rgn_box) != ERROR;
+}
+
 qintptr NativeResizeHit(QWidget& window, const MSG& msg) {
     RECT bounds{};
     if (IsZoomed(msg.hwnd) || !GetWindowRect(msg.hwnd, &bounds)) {
@@ -328,7 +355,38 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
         return false;
     }
 
+    // DefWindowProc paints classic non-client chrome (caption buttons and the 1 px caption-bottom
+    // rule) into the window DC for these messages once WM_NCCALCSIZE removes the non-client area,
+    // especially on Windows 10 where SetWindowRgn disables DWM non-client composition.
     switch (msg.message) {
+    case NcUahDrawCaption:
+    case NcUahDrawFrame:
+        *result = 0;
+        return true;
+    case WM_NCPAINT:
+        if (SuppressNonClientPaint(msg.hwnd)) {
+            *result = 0;
+            return true;
+        }
+        return false;
+    case WM_NCACTIVATE:
+        if (IsIconic(msg.hwnd)) {
+            return false;
+        }
+        // An lParam of -1 updates the activation state without repainting the non-client area.
+        *result = DefWindowProcW(msg.hwnd, WM_NCACTIVATE, msg.wParam, -1);
+        return true;
+    case WM_SETTEXT:
+    case WM_SETICON:
+        // Without WS_CAPTION DefWindowProc updates the title or icon (taskbar, Alt+Tab) without
+        // painting a caption. Restoring the style without SWP_FRAMECHANGED keeps the frame intact.
+        SetWindowLongPtrW(msg.hwnd, GWL_STYLE, style & ~WS_CAPTION);
+        *result = DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+        if (IsWindow(msg.hwnd)) {
+            SetWindowLongPtrW(msg.hwnd, GWL_STYLE,
+                              GetWindowLongPtrW(msg.hwnd, GWL_STYLE) | (style & WS_CAPTION));
+        }
+        return true;
     case WM_NCCALCSIZE: {
         auto& bounds = msg.wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(msg.lParam)->rgrc[0]
                                   : *reinterpret_cast<RECT*>(msg.lParam);
@@ -354,7 +412,9 @@ bool WindowsWindowFrame::HandleMessage(QWidget& window, void* message, qintptr* 
             return true;
         }
         auto* child = CaptionChildAt(window, msg);
-        if ((style & WS_MAXIMIZEBOX) && MaximizeButton(child)) {
+        // Only Windows 11 shows Snap Layouts on HTMAXBUTTON hover; on Windows 10 leaving the
+        // button in HTCLIENT keeps DefWindowProc from handling HTMAXBUTTON non-client mouse events.
+        if (SystemRoundsWindows() && (style & WS_MAXIMIZEBOX) && MaximizeButton(child)) {
             *result = HTMAXBUTTON;
             return true;
         }

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include "common/common_types.h"
 #include "common/swap.h"
@@ -102,7 +103,7 @@ public:
                                            bool should_pass_arguments, bool load_into_process,
                                            std::optional<FileSys::PatchManager> pm = {},
                                            std::vector<Core::NCE::Patcher>* patches = nullptr,
-                                           s32 patch_index = -1);
+                                           s32 patch_index = -1, std::string_view module = "nso");
 
     LoadResult Load(Kernel::KProcess& process, Core::System& system) override;
 

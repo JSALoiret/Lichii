@@ -37,6 +37,7 @@ struct TextureInst {
     IR::Block* block;
     /// The handle word reaches the handle only as the address of a load (see ReachesOutsideLoads)
     bool pointer_word{};
+    bool sampled_as_2d{};
 };
 
 using TextureInstVector = boost::container::small_vector<TextureInst, 24>;
@@ -1912,6 +1913,9 @@ TextureType ResolvedTextureType(Environment& env, const TextureInst& texture_ins
     const TextureType type{texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value()};
     switch (opcode) {
     case IR::Opcode::ImageQueryDimensions:
+        if (texture_inst.sampled_as_2d) {
+            return TextureType::Color2D;
+        }
         if (const auto it{handle_program_types.find(cbuf.handle_program)};
             it != handle_program_types.end()) {
             return it->second;
@@ -1999,6 +2003,34 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             handle_program_types.try_emplace(
                 texture_inst.cbuf.handle_program,
                 texture_inst.inst->Flags<IR::TextureInstInfo>().type.Value());
+        }
+    }
+    if (env.IsNativeProgram()) {
+        for (auto begin = to_replace.begin(); begin != to_replace.end();) {
+            const auto end = std::find_if(begin, to_replace.end(), [&](const TextureInst& other) {
+                return other.cbuf.index != begin->cbuf.index || other.cbuf.offset != begin->cbuf.offset;
+            });
+            bool sampled_as_2d = false;
+            for (auto it = begin; it != end; ++it) {
+                const auto op = it->inst->GetOpcode();
+                if (op == IR::Opcode::BoundImageSampleImplicitLod ||
+                    op == IR::Opcode::BoundImageSampleExplicitLod) {
+                    sampled_as_2d = it->inst->Flags<IR::TextureInstInfo>().type == TextureType::Color2D;
+                    if (!sampled_as_2d) {
+                        break;
+                    }
+                }
+            }
+            if (sampled_as_2d) {
+                for (auto it = begin; it != end; ++it) {
+                    if (it->inst->GetOpcode() == IR::Opcode::BoundImageQueryDimensions &&
+                        GetTextureHandleCached(env, it->cbuf) == 0 &&
+                        ReadTextureTypeCached(env, it->cbuf) == TextureType::Color1D) {
+                        it->sampled_as_2d = true;
+                    }
+                }
+            }
+            begin = end;
         }
     }
     const u32 sampled_dynamic_cap = DynamicSampledTextureCap(

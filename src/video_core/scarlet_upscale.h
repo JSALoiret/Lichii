@@ -29,9 +29,15 @@ constexpr bool Matches(u64 title, u64 key) {
     return title == ProgramId && key == OutputKey;
 }
 
-constexpr bool Enabled(bool nvidia_dlss, bool game_network, const char* override_mode) {
-    return nvidia_dlss && !game_network &&
-           (!override_mode || std::string_view{override_mode} == "dlss");
+constexpr bool Enabled(bool game_network, const char* override_mode) {
+    if (game_network) {
+        return false;
+    }
+    if (!override_mode || *override_mode == '\0') {
+        return true;
+    }
+    const std::string_view mode{override_mode};
+    return mode == "dlss" || mode == "fsr";
 }
 
 inline std::optional<std::array<f32, 2>> DecodeJitter(u32 last_column, u32 last_row,

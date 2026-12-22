@@ -497,44 +497,105 @@ std::unordered_map<u64, u8> UsedPipelinesFromLog(std::span<const ShaderCacheV2::
     return pipelines;
 }
 
+std::unordered_map<u64, u8> UsedComputePipelinesFromLog(
+    std::span<const ShaderCacheV2::LogRecord> live, u8 max_age) {
+    const std::vector<UsedSession> sessions = UsedSessions(live);
+    std::unordered_map<u64, u8> pipelines;
+    const size_t limit = std::min<size_t>(sessions.size(), max_age);
+    for (size_t age = 0; age < limit; ++age) {
+        for (const u64 hash : sessions[age].used.compute_pipelines) {
+            pipelines.try_emplace(hash, static_cast<u8>(age));
+        }
+    }
+    return pipelines;
+}
+
 std::vector<ShaderCacheV2::LogAppend> RelinkUsedPipelines(
     std::span<const ShaderCacheV2::LogRecord> live,
     std::span<const ShaderCacheV2::LogAppend> appends, u8 max_age,
-    std::unordered_map<u64, u8>& used) {
-    // A graphics record whose key moved is followed by the old key's tombstone. Used lists hold
-    // key hashes, which are the record keys.
+    std::unordered_map<u64, u8>& used, std::unordered_map<u64, u8>* used_compute) {
+    // A graphics or compute record whose key moved is followed by the old key's tombstone.
     std::unordered_map<u64, u64> moved;
+    std::unordered_map<u64, u64> moved_compute;
+    std::unordered_map<u64, const ShaderCacheV2::LogRecord*> live_compute_by_key;
+    for (const ShaderCacheV2::LogRecord& record : live) {
+        if (record.kind == RecordKind::Compute) {
+            live_compute_by_key.emplace(record.key, &record);
+        }
+    }
     for (size_t index = 0; index + 1 < appends.size(); ++index) {
         if (appends[index].kind == RecordKind::Graphics &&
             appends[index + 1].kind == RecordKind::Tombstone) {
             moved.emplace(appends[index + 1].key, appends[index].key);
+        } else if (appends[index].kind == RecordKind::Compute &&
+                   appends[index + 1].kind == RecordKind::Tombstone) {
+            const auto old_it = live_compute_by_key.find(appends[index + 1].key);
+            if (old_it != live_compute_by_key.end()) {
+                const auto old_key = PipelineRecordKey<ComputePipelineCacheKey>(
+                    old_it->second->payload);
+                const auto new_key = PipelineRecordKey<ComputePipelineCacheKey>(
+                    appends[index].payload);
+                if (old_key && new_key && old_key->Hash() != new_key->Hash()) {
+                    moved_compute.emplace(old_key->Hash(), new_key->Hash());
+                }
+            }
         }
     }
     std::vector<ShaderCacheV2::LogAppend> result;
-    if (moved.empty()) {
+    if (moved.empty() && moved_compute.empty()) {
         return result;
     }
     const auto new_key = [&moved](u64 key) {
         const auto it = moved.find(key);
         return it == moved.end() ? key : it->second;
     };
-    std::unordered_map<u64, u8> relinked_used;
-    for (const auto& [key, age] : used) {
-        const auto it = relinked_used.try_emplace(new_key(key), age).first;
-        it->second = std::min(it->second, age);
+    const auto new_compute_key = [&moved_compute](u64 key) {
+        const auto it = moved_compute.find(key);
+        return it == moved_compute.end() ? key : it->second;
+    };
+    if (!moved.empty()) {
+        std::unordered_map<u64, u8> relinked_used;
+        for (const auto& [key, age] : used) {
+            const auto it = relinked_used.try_emplace(new_key(key), age).first;
+            it->second = std::min(it->second, age);
+        }
+        used = std::move(relinked_used);
     }
-    used = std::move(relinked_used);
+    if (used_compute != nullptr && !moved_compute.empty()) {
+        std::unordered_map<u64, u8> relinked_compute;
+        for (const auto& [key, age] : *used_compute) {
+            const auto it = relinked_compute.try_emplace(new_compute_key(key), age).first;
+            it->second = std::min(it->second, age);
+        }
+        *used_compute = std::move(relinked_compute);
+    }
 
     std::vector<UsedSession> sessions = UsedSessions(live);
     sessions.resize(std::min<size_t>(sessions.size(), max_age));
     for (UsedSession& session : sessions) {
         std::vector<u64>& pipelines = session.used.pipelines;
-        if (std::ranges::none_of(pipelines, [&moved](u64 key) { return moved.contains(key); })) {
+        std::vector<u64>& compute = session.used.compute_pipelines;
+        const bool graphics_changed =
+            !moved.empty() &&
+            std::ranges::any_of(pipelines, [&moved](u64 key) { return moved.contains(key); });
+        const bool compute_changed =
+            !moved_compute.empty() &&
+            std::ranges::any_of(compute, [&moved_compute](u64 key) {
+                return moved_compute.contains(key);
+            });
+        if (!graphics_changed && !compute_changed) {
             continue;
         }
-        std::ranges::transform(pipelines, pipelines.begin(), new_key);
-        std::ranges::sort(pipelines);
-        pipelines.erase(std::ranges::unique(pipelines).begin(), pipelines.end());
+        if (graphics_changed) {
+            std::ranges::transform(pipelines, pipelines.begin(), new_key);
+            std::ranges::sort(pipelines);
+            pipelines.erase(std::ranges::unique(pipelines).begin(), pipelines.end());
+        }
+        if (compute_changed) {
+            std::ranges::transform(compute, compute.begin(), new_compute_key);
+            std::ranges::sort(compute);
+            compute.erase(std::ranges::unique(compute).begin(), compute.end());
+        }
         result.push_back({RecordKind::Used, session.key, ShaderCacheV2::EncodeUsed(session.used)});
     }
     return result;

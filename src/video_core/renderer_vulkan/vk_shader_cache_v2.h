@@ -121,12 +121,18 @@ struct RekeyedRecord {
     std::span<const VideoCommon::ShaderCacheV2::LogRecord> live, u8 max_age,
     std::vector<u64>& expired);
 
+/// Compute key hashes the newest `max_age` sessions of the log's Used records used, with how many
+/// sessions ago each was last used.
+[[nodiscard]] std::unordered_map<u64, u8> UsedComputePipelinesFromLog(
+    std::span<const VideoCommon::ShaderCacheV2::LogRecord> live, u8 max_age);
+
 /// The Used records of the newest `max_age` sessions that name a graphics pipeline `appends`
 /// (RelinkPipelineRecords) moved to another key, with the pipeline under its new key. `used`
 /// (UsedPipelinesFromLog) moves the same way.
 [[nodiscard]] std::vector<VideoCommon::ShaderCacheV2::LogAppend> RelinkUsedPipelines(
     std::span<const VideoCommon::ShaderCacheV2::LogRecord> live,
     std::span<const VideoCommon::ShaderCacheV2::LogAppend> appends, u8 max_age,
-    std::unordered_map<u64, u8>& used);
+    std::unordered_map<u64, u8>& used,
+    std::unordered_map<u64, u8>* used_compute = nullptr);
 
 } // namespace Vulkan

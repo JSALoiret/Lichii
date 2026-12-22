@@ -669,6 +669,11 @@ void ConfigureDialog::BuildSettings() {
                  QStringLiteral("cpu_ticks|%1|%2")
                      .arg(tr("Custom CPU ticks"), tr("Off uses the game’s timing")),
                  QStringLiteral("cpu_backend|%1").arg(tr("Backend")),
+#ifdef ARCHITECTURE_x86_64
+                 QStringLiteral("static_cpu|%1|%2")
+                     .arg(tr("Compile CPU code at startup"),
+                          tr("For 64-bit games with shared multicore Dynarmic. Uses more time and memory at startup.")),
+#endif
                  QStringLiteral("yield_backoff|%1|%2")
                      .arg(tr("Back off spinning threads"),
                           tr("Gives the host CPU core away when a guest thread spins on empty yields"))},
@@ -915,7 +920,8 @@ void ConfigureDialog::SetupControls(int controls) {
         };
         sections.append({{},
                          {},
-                         {key("connected"), key("type"), key("device"), key("profile"), key("map")},
+                         {key("connected"), key("type"), key("device"), key("direct_joycons"),
+                          key("profile"), key("map")},
                          chip});
         sections.append({tr("Vibration"),
                          {},
@@ -957,6 +963,8 @@ void ConfigureDialog::SetupControls(int controls) {
                       QStringLiteral("controller_navigation|%1").arg(tr("Controller navigation")),
                       QStringLiteral("enable_joycon_driver|%1|%2")
                           .arg(tr("Direct Joy-Con driver"), tr("Requires restarting Lichii")),
+                      QStringLiteral("enable_joycon2link_direct|%1|%2")
+                          .arg(tr("JoyCon2Link Direct"), tr("Requires restarting Lichii")),
                       QStringLiteral("enable_procon_driver|%1|%2")
                           .arg(tr("Direct Pro Controller driver"),
                                tr("Experimental. Requires restarting Lichii.")),
@@ -1246,6 +1254,7 @@ void ConfigureDialog::BuildShortcuts(int hotkeys) {
         {QStringLiteral("Toggle Mouse Panning"), 0},
         {QStringLiteral("Change Adapting Filter"), 1},
         {QStringLiteral("Change Docked Mode"), 1},
+        {QStringLiteral("Toggle JoyCon2Link Join/Split"), 1},
         {QStringLiteral("Change GPU Mode"), 1},
         {QStringLiteral("Toggle Framerate Limit"), 1},
         {QStringLiteral("Toggle Turbo Speed"), 1},
@@ -2122,6 +2131,12 @@ void ConfigureDialog::BuildControls(int category) {
             SettingsPage::BindCombo(device, {}, {}, [player = input_tab->Player(i)] {
                 emit player->RefreshInputDevices();
             }));
+        if (i == 0) {
+            if (auto* actions = input_tab->DirectJoyConActions()) {
+                settings_page->AddAdvancedRow(category, key("direct_joycons"), tr("JoyCon2Link Direct"),
+                                              {}, actions);
+            }
+        }
         auto* profiles = new QWidget;
         auto* profile_layout = new QHBoxLayout(profiles);
         profile_layout->setContentsMargins(0, 0, 0, 0);

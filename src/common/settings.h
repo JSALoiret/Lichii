@@ -301,6 +301,9 @@ struct Values {
 
     // Give the host core away while a guest thread spins on yields that find nothing to switch to.
     SwitchableSetting<bool> yield_backoff{linkage, false, "yield_backoff", Category::Cpu};
+#ifdef ARCHITECTURE_x86_64
+    SwitchableSetting<bool> static_cpu{linkage, false, "static_cpu", Category::Cpu};
+#endif
 
     Setting<bool> cpuopt_page_tables{linkage, true, "cpuopt_page_tables", Category::CpuDebug};
     Setting<bool> cpuopt_block_linking{linkage, true, "cpuopt_block_linking", Category::CpuDebug};
@@ -929,7 +932,7 @@ struct Values {
     Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
     Setting<bool> renderer_shader_feedback{linkage, false, "shader_feedback",
                                            Category::RendererDebug};
-    Setting<bool> use_graphics_pipeline_library{linkage, false, "use_graphics_pipeline_library",
+    Setting<bool> use_graphics_pipeline_library{linkage, true, "use_graphics_pipeline_library",
                                                Category::RendererDebug};
     Setting<bool> enable_nsight_aftermath{linkage, false, "nsight_aftermath",
                                           Category::RendererDebug};
@@ -1011,6 +1014,8 @@ struct Values {
     };
     Setting<bool> controller_navigation{linkage, true, "controller_navigation", Category::Controls};
     Setting<bool> enable_joycon_driver{linkage, true, "enable_joycon_driver", Category::Controls};
+    Setting<bool> enable_joycon2link_direct{linkage, false, "enable_joycon2link_direct",
+                                          Category::Controls};
     Setting<bool> enable_procon_driver{linkage, false, "enable_procon_driver", Category::Controls};
 
     SwitchableSetting<bool> vibration_enabled{linkage, true, "vibration_enabled",

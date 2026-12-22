@@ -853,17 +853,7 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
         download.early = early;
         download.first_extra_copy = first_extra_copy;
         for (const Copy& entry : copies) {
-            download.min_addr = (std::min)(download.min_addr, entry.begin);
-            download.max_end = (std::max)(download.max_end, entry.begin + entry.copy.size);
-            download.write_ranges.Add(entry.begin, entry.copy.size);
-            if (entry.speculative) {
-                if (!download.speculative_clean_ranges) {
-                    download.speculative_clean_ranges.emplace();
-                }
-                download.speculative_clean_ranges->Add(entry.begin, entry.copy.size);
-            } else {
-                download.clean_ranges.Add(entry.begin, entry.copy.size);
-            }
+            download.AddCopyRange(entry.begin, entry.copy.size, entry.speculative);
         }
         if (check) {
             download.min_addr = (std::min)(download.min_addr, check->read_begin);
@@ -1061,14 +1051,8 @@ BufferCache<P>::PrepareUnlentDownloadRanges(std::span<const std::pair<DAddr, u64
                                              .size = end - begin,
                                          }});
             total_size_bytes += Common::AlignUp(end - begin, 64);
-            download.write_ranges.Add(begin, end - begin);
-            if (speculative) {
-                if (!download.speculative_clean_ranges) {
-                    download.speculative_clean_ranges.emplace();
-                }
-                download.speculative_clean_ranges->Add(begin, end - begin);
-            } else {
-                download.clean_ranges.Add(begin, end - begin);
+            download.AddCopyRange(begin, end - begin, speculative);
+            if (!speculative) {
                 read_download_ranges.Add(begin, end - begin);
             }
         };

@@ -63,6 +63,9 @@ public:
         Addon = 2,
     };
 
+    enum class MetadataLayout { Standard, Shifted, ShiftedWithStandardControl };
+    static MetadataLayout DetectMetadataLayout(std::span<const u8> block);
+    static u16 MetadataTag(u16 stored, std::span<const u8> value, MetadataLayout layout);
 
     struct PackageInfo {
         u64 title_id{};
@@ -77,6 +80,7 @@ public:
 
         std::vector<u8> npdm;
         std::vector<u8> nacp;
+        std::optional<std::array<u8, 32>> legacy_build_id;
         std::string title_name;
         std::string publisher;
         std::string source_dump;
@@ -84,6 +88,8 @@ public:
         std::vector<u8> icon;
         std::vector<std::pair<std::string, std::vector<u8>>> localized_icons;
         std::string display_version;
+
+        std::string DisplayVersion() const;
     };
 
     struct ProgramSelection {

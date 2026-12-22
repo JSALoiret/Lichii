@@ -252,6 +252,7 @@ add_executable(tests
     hid_core/npad_assignment.cpp
     hid_core/second_button_binding.cpp
     hid_core/sensor_info.cpp
+    hid_core/joycon2link_reconnect_replay.cpp
     common/flat_allocator.cpp
     common/paged_scalar.cpp
     common/queue_lifetime.cpp
@@ -419,6 +420,8 @@ add_executable(tests
     video_core/usage_tracker.cpp
     video_core/nx2_backx.cpp
     video_core/vertex_input_cache.cpp
+    video_core/detached_graphics_environment.cpp
+    video_core/graphics_pipeline_library_policy.cpp
     video_core/shader_invalidation.cpp
     video_core/descriptor_table.cpp
     video_core/descriptor_payload_growth.cpp
@@ -432,8 +435,10 @@ add_executable(tests
     video_core/shader_attributes.cpp
     video_core/indirect_reset.cpp
     video_core/stale_pages.cpp
+    input_common/amiibo_files.cpp
     input_common/calibration_configuration_job.cpp
     input_common/udp_release.cpp
+    input_common/joycon2link_direct_senders.cpp
 )
 
 create_target_directory_groups(tests)
@@ -491,7 +496,13 @@ if (TARGET dynarmic::dynarmic)
 
     # The shared code cache is x64 only.
     if (ARCHITECTURE_x86_64)
-        target_sources(tests PRIVATE core/jit_shared_cache.cpp)
+        set(a64_cache_tests
+            core/jit_shared_cache.cpp
+            core/static_bench.cpp
+            core/static_guest.cpp
+            core/static_invalidation.cpp
+            core/static_plan.cpp)
+        target_sources(tests PRIVATE ${a64_cache_tests})
         if (DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
             set_property(SOURCE core/jit_shared_cache.cpp APPEND PROPERTY
                 COMPILE_DEFINITIONS DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
@@ -500,7 +511,7 @@ if (TARGET dynarmic::dynarmic)
         # The shared code cache test on its own for ThreadSanitizer: configure a separate build with
         # -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread (dynarmic must be
         # instrumented too), then build and run jit_shared_cache_tests.
-        add_executable(jit_shared_cache_tests EXCLUDE_FROM_ALL core/jit_shared_cache.cpp)
+        add_executable(jit_shared_cache_tests EXCLUDE_FROM_ALL ${a64_cache_tests})
         target_link_libraries(jit_shared_cache_tests PRIVATE common dynarmic::dynarmic
             Catch2::Catch2WithMain Threads::Threads)
     endif()
@@ -712,7 +723,8 @@ add_executable(shader_translation_tests
     video_core/tess_indexed_attribute_load.cpp
     video_core/indexed_stores_direct_outputs.cpp
     video_core/spirv_declared_image_capabilities.cpp
-    ../video_core/shader_stage_translation.cpp)
+    ../video_core/shader_stage_translation.cpp
+    ../video_core/stage_cache.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/unreachable_software_hmma.cpp)
 target_link_libraries(shader_translation_tests PRIVATE common shader_recompiler
     Catch2::Catch2WithMain Threads::Threads)

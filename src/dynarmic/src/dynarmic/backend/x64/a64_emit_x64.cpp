@@ -84,7 +84,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 A64EmitX64::~A64EmitX64() = default;
 
-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
+A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* entered) noexcept {
     if (conf.very_verbose_debugging_output) [[unlikely]] {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -147,6 +147,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
     // Start emitting.
     code.align();
     const auto* const entrypoint = code.getCurr();
+    if (entered) {
+        static_assert(std::atomic<u8>::is_always_lock_free && sizeof(std::atomic<u8>) == 1);
+        Xbyak::Label seen;
+        code.mov(rax, reinterpret_cast<uintptr_t>(entered));
+        code.cmp(code.byte[rax], 0);
+        code.jne(seen);
+        code.mov(code.byte[rax], 1);
+        code.L(seen);
+    }
     code.nzcv_flags_pos = nullptr;
     code.nzcv_live_pos = nullptr;
     check_bit_in_zf = false;

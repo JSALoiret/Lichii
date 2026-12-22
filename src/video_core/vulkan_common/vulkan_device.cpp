@@ -32,6 +32,7 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "video_core/nx2_stutter_trace.h"
+#include "video_core/vulkan_common/graphics_pipeline_library_policy.h"
 #include "video_core/vulkan_common/integrated_vram_cap.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
@@ -704,6 +705,12 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         LOG_WARNING(Render_Vulkan, "Qualcomm drivers require scaled vertex format emulation.");
         has_broken_descriptor_aliasing = true;
         LOG_WARNING(Render_Vulkan, "Qualcomm drivers have broken descriptor aliasing.");
+        if (extensions.push_descriptor &&
+            properties.properties.driverVersion == VK_MAKE_VERSION(512, 676, 53)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Disabling push descriptors on Qualcomm 512.676.53 to avoid heap corruption");
+            RemoveExtension(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+        }
         LOG_WARNING(Render_Vulkan, "Qualcomm drivers have broken color write enable.");
         RemoveExtensionFeature(extensions.color_write_enable, features.color_write_enable,
                                VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
@@ -2259,11 +2266,13 @@ void Device::RemoveUnsuitableExtensions() {
                                VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     }
 
-    if (!extensions.graphics_pipeline_library || !extensions.pipeline_library ||
-        !features.graphics_pipeline_library.graphicsPipelineLibrary ||
-        !properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking ||
-        !properties.graphics_pipeline_library.graphicsPipelineLibraryIndependentInterpolationDecoration ||
-        GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+    if (!CanUseFastLinkedGraphicsPipelineLibrary(
+            extensions.graphics_pipeline_library, extensions.pipeline_library,
+            features.graphics_pipeline_library.graphicsPipelineLibrary != VK_FALSE,
+            properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking != VK_FALSE,
+            properties.graphics_pipeline_library
+                    .graphicsPipelineLibraryIndependentInterpolationDecoration != VK_FALSE,
+            GetDriverID()) ||
         !Settings::values.use_graphics_pipeline_library.GetValue()) {
         RemoveExtensionFeature(extensions.graphics_pipeline_library,
                                features.graphics_pipeline_library,

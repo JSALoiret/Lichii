@@ -77,7 +77,11 @@ FileType AppLoader_NSO::IdentifyType(const FileSys::VirtualFile& in_file) {
     return FileType::NSO;
 }
 
-std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::System& system, const FileSys::VfsFile& nso_file, VAddr load_base, bool should_pass_arguments, bool load_into_process, std::optional<FileSys::PatchManager> pm, std::vector<Core::NCE::Patcher>* patches, s32 patch_index) {
+std::optional<VAddr> AppLoader_NSO::LoadModule(
+    Kernel::KProcess& process, Core::System& system, const FileSys::VfsFile& nso_file,
+    VAddr load_base, bool should_pass_arguments, bool load_into_process,
+    std::optional<FileSys::PatchManager> pm, std::vector<Core::NCE::Patcher>* patches,
+    s32 patch_index, std::string_view module) {
     if (nso_file.GetSize() < sizeof(NSOHeader))
         return std::nullopt;
     NSOHeader nso_header{};
@@ -619,7 +623,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(Kernel::KProcess& process, Core::
         }
     }
     LOG_INFO(Loader, "Module {} loaded at {:#x} (size {:#x})", nso_file.GetName(), load_base, image_size);
-    process.LoadModule(system.Kernel(), std::move(codeset), load_base);
+    process.LoadModule(system.Kernel(), std::move(codeset), load_base, module, text_segment.size);
     if (name == "main" && process.GetProgramId() == Settings::MarioKartWorldProgramId) {
         process.SetMkwDynamicFpsPatchApplied(mkw_dynamic_fps_patch_applied);
         process.SetMkwFrameModeAddress(

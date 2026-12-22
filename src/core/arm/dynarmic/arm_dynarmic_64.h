@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include "common/container/unordered_map.h"
 
@@ -93,6 +94,11 @@ public:
                   std::shared_ptr<Dynarmic::A64::SharedCodeCache> shared_code_cache = {});
     ~ArmDynarmic64() override;
 
+#ifdef ARCHITECTURE_x86_64
+    void RegisterStaticModule(std::string_view name, u64 base, size_t size) override;
+    void CompileStaticModules() override;
+#endif
+
     Architecture GetArchitecture() const override {
         return Architecture::AArch64;
     }
@@ -129,6 +135,18 @@ private:
     std::shared_ptr<Dynarmic::A64::SharedCodeCache> m_shared_code_cache;
 
     std::optional<Dynarmic::A64::Jit> m_jit{};
+
+#ifdef ARCHITECTURE_x86_64
+    struct StaticModule {
+        std::string name;
+        u64 base;
+        size_t size;
+    };
+    std::vector<StaticModule> m_static_modules;
+    std::optional<std::chrono::steady_clock::time_point> m_next_report;
+    u32 m_static_runs{};
+    void ReportStaticExecution() const;
+#endif
 
     // SVC callback
     u32 m_svc{};

@@ -25,6 +25,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/dlss_contract.h"
 #include "video_core/fire_emblem_upscale.h"
+#include "video_core/legends_za_upscale.h"
 #include "video_core/scarlet_upscale.h"
 #include "video_core/front_qmd.h"
 #include "video_core/nx2_compute_writes.h"
@@ -863,6 +864,12 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
         }
     }
     if (dlss_chain.output_pass) {
+        if (Settings::GetCurrentProgramID() == VideoCommon::LegendsZA::ProgramId) {
+            if (dispatched) {
+                TryLegendsZAUpscale();
+            }
+            return dispatched;
+        }
         if (Settings::GetCurrentProgramID() == VideoCommon::ScarletUpscale::ProgramId) {
             return TryScarletUpscale() || dispatched;
         }
@@ -889,9 +896,18 @@ constexpr u32 DLSS_CHECK_MISMATCH_PERCENT = 3;
 /// Track captured network passes and return whether native dispatch should be skipped.
 /// Spatial-only chains still dispatch natively and replace the display output afterward.
 bool KeplerCompute::ProcessGameDlss(u64 program_id, u64 native_key) {
+    namespace ZA = VideoCommon::LegendsZA;
+    if (ZA::Matches(program_id, native_key)) {
+        if (native_key == ZA::PrepassKey) {
+            CaptureLegendsZAInputs();
+        } else {
+            dlss_chain.output_pass = true;
+        }
+        return false;
+    }
     if (VideoCommon::ScarletUpscale::Matches(program_id, native_key)) {
         dlss_chain.output_pass = VideoCommon::ScarletUpscale::Enabled(
-            Settings::values.nvidia_dlss.GetValue(), Settings::values.game_dlss_network.GetValue(),
+            Settings::values.game_dlss_network.GetValue(),
             std::getenv("EDEN_NX2_DLSS_REPLACEMENT"));
         return false;
     }
@@ -1748,11 +1764,82 @@ static Fermi2D::Surface UpscaleSurface(const Texture::TICEntry& tic, RenderTarge
     return result;
 }
 
+void KeplerCompute::CaptureLegendsZAInputs() {
+    namespace ZA = VideoCommon::LegendsZA;
+    using namespace VideoCommon::FireEmblemUpscale;
+    (void)fe_upscale_jitter.Take();
+    dlss_motion_vectors.reset();
+    const auto& cb = launch_description.const_buffer_config[0];
+    if (!ZA::UseTemporal(Settings::values.game_dlss_network.GetValue(),
+                         std::getenv("EDEN_NX2_DLSS_REPLACEMENT")) ||
+        !(launch_description.const_buffer_enable_mask & 1) || cb.size.Value() < 0x288 ||
+        !memory_manager.IsFullyMappedRange(cb.Address(), 0x288)) {
+        return;
+    }
+    const auto word = [&](u32 offset) { return memory_manager.Read<u32>(cb.Address() + offset); };
+    const u32 width = word(0x188) + 1;
+    const u32 height = word(0x18c) + 1;
+    if (word(0x160) != ZA::OutputSize[0] || word(0x164) != ZA::OutputSize[1] ||
+        !ZA::ValidRegion(width, height)) {
+        return;
+    }
+    const auto color = ConstBuffer0Image(PrepassColorOffset);
+    if (!color) {
+        return;
+    }
+    fe_upscale_jitter.Capture(color->Address(), width, height,
+                              {std::bit_cast<f32>(word(JitterOffset)),
+                               std::bit_cast<f32>(word(JitterOffset + 4))});
+    dlss_motion_vectors = ConstBuffer0Image(0x284);
+}
+
+void KeplerCompute::TryLegendsZAUpscale() {
+    namespace ZA = VideoCommon::LegendsZA;
+    using namespace VideoCommon::FireEmblemUpscale;
+    using VideoCore::Surface::PixelFormat;
+    const auto jitter = fe_upscale_jitter.Take();
+    const auto motion = std::exchange(dlss_motion_vectors, std::nullopt);
+    const auto& cb = launch_description.const_buffer_config[0];
+    constexpr u32 needed = RenderLastColumnOffset + 4;
+    if (!jitter || !motion || !(launch_description.const_buffer_enable_mask & 1) ||
+        cb.size.Value() < needed || !memory_manager.IsFullyMappedRange(cb.Address(), needed)) {
+        return;
+    }
+    const auto word = [&](u32 offset) { return memory_manager.Read<u32>(cb.Address() + offset); };
+    const std::array region{jitter->width, jitter->height};
+    if (!ZA::MatchesOutput(region, jitter->offset,
+                           {word(RenderLastColumnOffset), word(RenderLastRowOffset)},
+                           {word(0x35c), word(0x358)},
+                           {std::bit_cast<f32>(word(0x388)), std::bit_cast<f32>(word(0x38c))})) {
+        return;
+    }
+    const auto input = ConstBuffer0Image(OutputColorInputOffset);
+    const auto output = ConstBuffer0Image(OutputColorOffset);
+    const auto valid = [](const std::optional<Texture::TICEntry>& image, PixelFormat format) {
+        return image && PlainImage(*image) && image->Width() == ZA::OutputSize[0] &&
+               image->Height() == ZA::OutputSize[1] &&
+               VideoCommon::TryPixelFormatFromTextureInfo(
+                   image->format, image->r_type, image->g_type, image->b_type, image->a_type,
+                   image->srgb_conversion != 0) == format;
+    };
+    if (!valid(input, PixelFormat::B10G11R11_FLOAT) ||
+        !valid(output, PixelFormat::B10G11R11_FLOAT) || !valid(motion, PixelFormat::R16G16_FLOAT) ||
+        input->Address() != jitter->color || input->Address() == output->Address() ||
+        motion->Address() == output->Address() || motion->Address() == input->Address()) {
+        return;
+    }
+    (void)rasterizer->AccelerateTemporalUpscale(
+        UpscaleSurface(*input, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(*output, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(*motion, RenderTargetFormat::R16G16_FLOAT), nullptr, jitter->offset,
+        ZA::MotionScale(jitter->width, jitter->height), true, region);
+}
+
 bool KeplerCompute::TryScarletUpscale() {
     namespace Scarlet = VideoCommon::ScarletUpscale;
     using VideoCore::Surface::PixelFormat;
     const auto& cb = launch_description.const_buffer_config[0];
-    if (!rasterizer->UsesNvidiaDlss() || !(launch_description.const_buffer_enable_mask & 1) ||
+    if (!(launch_description.const_buffer_enable_mask & 1) ||
         cb.size.Value() < Scarlet::OutputOffset + 4 ||
         !memory_manager.IsFullyMappedRange(cb.Address(), Scarlet::OutputOffset + 4)) {
         return false;

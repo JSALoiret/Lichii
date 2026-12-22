@@ -1831,6 +1831,20 @@ private:
         size_t first_extra_copy{};
         /// Recorded right after a GPU write, before any read (RecordEarlyDownloads)
         bool early{};
+
+        void AddCopyRange(DAddr begin, u64 size, bool speculative) {
+            min_addr = (std::min)(min_addr, begin);
+            max_end = (std::max)(max_end, begin + size);
+            write_ranges.Add(begin, size);
+            if (!speculative) {
+                clean_ranges.Add(begin, size);
+                return;
+            }
+            if (!speculative_clean_ranges) {
+                speculative_clean_ranges.emplace();
+            }
+            speculative_clean_ranges->Add(begin, size);
+        }
     };
     bool ResolvePendingReadDownload(ReadDownload& download);
     /// Oldest first, and written to guest memory in that order: none lands over newer bytes.
