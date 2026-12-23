@@ -1581,6 +1581,8 @@ public:
                          Span<VkImageMemoryBarrier> image_barriers) const noexcept {
         BarrierBatch::requested.fetch_add(1, std::memory_order_relaxed);
         if (!BarrierBatch::enabled.load(std::memory_order_relaxed)) {
+            // Held ones, if it was just turned off (LichiiTune), come first.
+            FlushBarriers();
             BarrierBatch::emitted.fetch_add(1, std::memory_order_relaxed);
             EmitPipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, memory_barriers,
                                 buffer_barriers, image_barriers);

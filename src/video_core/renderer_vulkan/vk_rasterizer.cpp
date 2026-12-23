@@ -27,6 +27,7 @@
 #include <fmt/format.h>
 
 #include "video_core/renderer_vulkan/draw_params.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
 
@@ -7277,6 +7278,9 @@ void RasterizerVulkan::FlushWork(bool ends_pass) {
             return std::nullopt;
         }();
         budget = configured_budget.value_or(SubmissionPolicy::DefaultNativeBudget);
+        if (const u32 tuned = VideoCommon::LichiiTune::draws.load(std::memory_order_relaxed)) {
+            budget = tuned;
+        }
     }
     u32 legacy_budget = 4096;
     if (!native && !android) {

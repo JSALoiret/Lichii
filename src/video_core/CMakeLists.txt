@@ -124,6 +124,7 @@ add_library(video_core STATIC
     gpu_timestamp.h
     gpu_split.cpp
     gpu_split.h
+    lichii_tune.h
     gpu_thread.cpp
     gpu_thread.h
     gpu_trace/map_log.h

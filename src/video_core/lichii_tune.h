@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <atomic>
+
+#include "common/common_types.h"
+
+/// Submission settings the debug server's `tune` changes while a game runs, so one scene can be
+/// timed with and without each in the same launch. The defaults keep the usual behaviour.
+namespace VideoCommon::LichiiTune {
+
+/// Fences batched within this many microseconds (EDEN_NX2_FENCE_FLUSH_US); -1: not set here.
+inline std::atomic<s64> fence_us{-1};
+/// Draws per submission (EDEN_NX2_FLUSH_DRAWS); 0: not set here.
+inline std::atomic<u32> draws{0};
+/// Submit early when the GPU is idle.
+inline std::atomic<bool> idle_gpu{true};
+
+/// Merging of consecutive barriers (LICHII_MERGE_BARRIERS), in vulkan_device.cpp.
+void SetMergeBarriers(bool on);
+[[nodiscard]] bool MergeBarriers();
+
+} // namespace VideoCommon::LichiiTune

@@ -32,6 +32,7 @@
 #include <ranges>
 #include "common/settings.h"
 #include "common/settings_enums.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/renderer_vulkan/line_rasterization.h"
 #include "video_core/vulkan_common/graphics_pipeline_library_policy.h"
@@ -57,6 +58,18 @@
 #include <adrenotools/bcenabler.h>
 #include <android/api-level.h>
 #endif
+
+namespace VideoCommon::LichiiTune {
+
+void SetMergeBarriers(bool on) {
+    Vulkan::vk::BarrierBatch::enabled.store(on, std::memory_order_relaxed);
+}
+
+bool MergeBarriers() {
+    return Vulkan::vk::BarrierBatch::enabled.load(std::memory_order_relaxed);
+}
+
+} // namespace VideoCommon::LichiiTune
 
 namespace Vulkan {
 using namespace Common::Literals;

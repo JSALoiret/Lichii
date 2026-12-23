@@ -18,6 +18,7 @@
 #include <boost/container/small_vector.hpp>
 #include <fmt/format.h>
 
+#include "video_core/lichii_tune.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
 #include "common/logging.h"
@@ -256,13 +257,15 @@ bool Scheduler::DeferFlush() {
     // kept the Vulkan worker busy submitting. Batched within 500 us: ~10-15% more fps there.
     // Command list copies after dispatches were ~9,000 more a second, of which the front waited
     // for about 5%.
-    static const s64 interval_us = [] {
+    static const s64 configured_us = [] {
         const char* value = std::getenv("EDEN_NX2_FENCE_FLUSH_US");
         if (value != nullptr) {
             return static_cast<s64>(std::atoll(value));
         }
         return s64{500};
     }();
+    const s64 tuned_us = VideoCommon::LichiiTune::fence_us.load(std::memory_order_relaxed);
+    const s64 interval_us = tuned_us >= 0 ? tuned_us : configured_us;
     if (interval_us <= 0 || !VideoCommon::GpuSplit::Get().Active() ||
         !VideoCommon::GpuSplit::OwnsScheduler() ||
         std::chrono::steady_clock::now() - last_flush >= std::chrono::microseconds{interval_us}) {
@@ -285,6 +288,9 @@ bool Scheduler::IdleGpuAwaitsWork() {
     // release) waits for the GPU to run all of it. 100 us left the least of that wait among 50,
     // 100 and 200 us.
     static constexpr auto age = std::chrono::microseconds{100};
+    if (!VideoCommon::LichiiTune::idle_gpu.load(std::memory_order_relaxed)) {
+        return false;
+    }
     // Don't wait for a follower packet just to probe. A deferred clear belongs to the next pass.
     if ((render_recorders && VideoCommon::GpuSplit::BackHasPendingRender()) || state.renderpass ||
         deferred_clear.framebuffer || !RecordedSinceSubmit()) {

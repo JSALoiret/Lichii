@@ -39,6 +39,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_trace/recorder.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/renderer_base.h"
 
@@ -668,6 +669,27 @@ json RenderFollower(ToolState&, const json& params) {
     return {{"previous", previous}, {"on", split.RenderPosting()}};
 }
 
+/// Changes the submission settings while the game runs and returns the current ones.
+json Tune(ToolState&, const json& params) {
+    using namespace VideoCommon::LichiiTune;
+    if (params.contains("fence_us")) {
+        fence_us = params.at("fence_us").get<s64>();
+    }
+    if (params.contains("draws")) {
+        draws = params.at("draws").get<u32>();
+    }
+    if (params.contains("idle_gpu")) {
+        idle_gpu = params.at("idle_gpu").get<bool>();
+    }
+    if (params.contains("merge_barriers")) {
+        SetMergeBarriers(params.at("merge_barriers").get<bool>());
+    }
+    return {{"fence_us", fence_us.load()},
+            {"draws", draws.load()},
+            {"idle_gpu", idle_gpu.load()},
+            {"merge_barriers", MergeBarriers()}};
+}
+
 json ReadMemory(ToolState& state, const json& params) {
     const u64 address = AddressParam(params, "address");
     const u64 size = ReadSize(params, address);
@@ -1035,6 +1057,7 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
         {"speed_limit", handler(SpeedLimit)},
         {"host_timing", handler(HostTiming)},
         {"render_follower", handler(RenderFollower)},
+        {"tune", handler(Tune)},
         {"read_memory", handler(ReadMemory)},
         {"search_memory", handler(SearchMemory)},
         {"read_gpu_memory", handler(ReadGpuMemory)},
