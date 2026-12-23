@@ -3,11 +3,15 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <source_location>
 #include <string_view>
 #include <thread>
@@ -16,6 +20,7 @@
 #include <vector>
 
 #include <boost/container/deque.hpp>
+#include <boost/icl/interval_set.hpp>
 
 #include "common/address_space.h"
 #include "common/address_space.inc"
@@ -26,6 +31,7 @@
 #include "common/paged_scalar.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/thread.h"
 #include "core/device_memory.h"
 #include "core/device_memory_manager.h"
 #include "core/memory.h"
@@ -179,6 +185,19 @@ inline void ReportUnmappedRead(DAddr first_unmapped, DAddr address, size_t size,
     }
 }
 
+/// EDEN_NX2_WARM_VIEW=0 turns it off. Only Windows takes the page faults the warming is for.
+[[nodiscard]] inline bool WarmViewEnabled() {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* value = std::getenv("EDEN_NX2_WARM_VIEW");
+        return value == nullptr || value[0] != '0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 template <typename DTraits>
 struct DeviceMemoryManagerAllocator {
     static constexpr size_t device_virtual_bits = DTraits::device_virtual_bits;
@@ -189,6 +208,11 @@ struct DeviceMemoryManagerAllocator {
 
     Common::FlatAllocator<DAddr, 0, device_virtual_bits> main_allocator;
     MultiAddressContainer multi_dev_address;
+    /// The mapped device pages, for WarmMappedMemory. Under mapping_guard.
+    boost::icl::interval_set<size_t> warm_pages;
+    /// The device pages mapped since WarmMappedMemory's last pass, which empties it. Under
+    /// mapping_guard.
+    boost::icl::interval_set<size_t> warm_fresh;
 
     /// Returns true when vaddr -> vaddr+size is fully contained in the buffer
     template <bool pin_area>
@@ -318,6 +342,213 @@ void DeviceMemoryManager<Traits>::HintCold(DAddr address, size_t size) {
 }
 
 template <typename Traits>
+void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_token stop) {
+#ifdef _WIN32
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    Common::SetCurrentThreadName("DeviceMemory:WarmView");
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+    // A pass comes every quarter second while passes find BusyPages or more to read (an area is
+    // loading), backing off to one every two seconds: textures are written when an area loads
+    // and first read when they come into view, usually seconds later.
+    constexpr std::chrono::milliseconds ShortWait = 250ms;
+    constexpr std::chrono::milliseconds LongWait = 2000ms;
+    constexpr u64 BusyPages = 256;
+    // Asking costs about as much for a page the guest never touched as for one it did, and most
+    // mapped memory that is not resident yet stays that way. So each chunk of device pages has
+    // a level: it is asked about once in 2^level passes, chunks taking turns. A chunk that had
+    // nothing to read goes up a level, to BusyLevel while passes come at the short wait and to
+    // QuietLevel once they come at the long one. A chunk that had something, or was mapped
+    // since the last pass, is asked about every pass again, and from WakePages on so are the
+    // WakeChunks chunks on each side of it: what is loaded together mostly lies together.
+    constexpr size_t ChunkPages = 256;
+    constexpr u8 BusyLevel = 2;
+    constexpr u8 QuietLevel = 4;
+    constexpr u64 WakePages = 8;
+    constexpr size_t WakeChunks = 8;
+    constexpr size_t NoChunk = (std::numeric_limits<size_t>::max)();
+    // Pages can leave the working set again (HintCold, the zero trim, the host), so what is
+    // known about them is dropped every this many passes, and after the host was short of RAM.
+    constexpr u32 ForgetPasses = 256;
+    const Common::HostMemory& buffer = device_memory_ptr->buffer;
+    // One bit per page of the backing: resident through it, so not asked about again.
+    std::vector<u64> known((buffer.BackingSize() >> Memory::LICHII_PAGEBITS) / 64 + 1);
+    // One byte per chunk of the device address space.
+    std::vector<u8> levels((device_as_size >> Memory::LICHII_PAGEBITS) / ChunkPages);
+    std::vector<std::pair<size_t, size_t>> ranges;
+    std::vector<std::pair<size_t, size_t>> fresh;
+    std::array<VAddr, ChunkPages> addresses;
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::chrono::milliseconds interval = ShortWait;
+    bool forget = false;
+    Common::HostMemory::WarmStats total{};
+    double total_ms = 0.0;
+    u64 logged_touched = 0;
+    Clock::time_point logged_at{};
+    // Since the last log line.
+    u32 recent_passes = 0;
+    u64 recent_asked = 0;
+    double recent_ms = 0.0;
+    for (u32 pass = 1;; ++pass) {
+        {
+            std::unique_lock lock{mutex};
+            wake.wait_for(lock, stop, interval, [] { return false; });
+        }
+        if (stop.stop_requested()) {
+            return;
+        }
+        if (Common::IsHostLowOnMemory()) {
+            // The host wants pages out of working sets, not in.
+            interval = LongWait;
+            forget = true;
+            continue;
+        }
+        if (forget || pass % ForgetPasses == 0) {
+            std::fill(known.begin(), known.end(), u64{0});
+            forget = false;
+        }
+        ranges.clear();
+        fresh.clear();
+        {
+            std::scoped_lock lk(mapping_guard);
+            for (const auto& range : impl->warm_pages) {
+                ranges.emplace_back(boost::icl::first(range), boost::icl::last(range) + 1);
+            }
+            for (const auto& range : impl->warm_fresh) {
+                fresh.emplace_back(boost::icl::first(range), boost::icl::last(range) + 1);
+            }
+            impl->warm_fresh.clear();
+        }
+        const Clock::time_point start = Clock::now();
+        for (const auto& [first_page, end_page] : fresh) {
+            for (size_t chunk = first_page / ChunkPages;
+                 chunk * ChunkPages < end_page && chunk < levels.size(); ++chunk) {
+                levels[chunk] = 0;
+            }
+        }
+        const u8 top_level = interval >= LongWait ? QuietLevel : BusyLevel;
+        Common::HostMemory::WarmStats found{}; // This pass
+        u64 chunks = 0;
+        u64 chunks_asked = 0;
+        // Two mapped ranges can share a chunk; they follow each other, and the chunk's level is
+        // set once, after the last of them.
+        size_t chunk_in_hand = NoChunk;
+        u8 level_in_hand = 0;
+        bool due = false;
+        bool chunk_changed = false;
+        u64 chunk_read = 0;
+        const auto close_chunk = [&] {
+            if (chunk_in_hand == NoChunk || !due) {
+                return;
+            }
+            if (!chunk_changed) {
+                levels[chunk_in_hand] =
+                    level_in_hand < top_level ? static_cast<u8>(level_in_hand + 1) : top_level;
+                return;
+            }
+            levels[chunk_in_hand] = 0;
+            if (chunk_read >= WakePages) {
+                const size_t wake_begin = chunk_in_hand - (std::min)(chunk_in_hand, WakeChunks);
+                const size_t wake_end =
+                    (std::min)(chunk_in_hand + WakeChunks + 1, levels.size());
+                std::fill(levels.begin() + static_cast<std::ptrdiff_t>(wake_begin),
+                          levels.begin() + static_cast<std::ptrdiff_t>(wake_end), u8{0});
+            }
+        };
+        for (const auto& [first_page, end_page] : ranges) {
+            for (size_t chunk = first_page / ChunkPages;
+                 chunk * ChunkPages < end_page && chunk < levels.size(); ++chunk) {
+                if (chunk != chunk_in_hand) {
+                    close_chunk();
+                    chunk_in_hand = chunk;
+                    level_in_hand = (std::min)(levels[chunk], top_level);
+                    due = ((size_t{pass} + chunk) & ((size_t{1} << level_in_hand) - 1)) == 0;
+                    chunk_changed = false;
+                    chunk_read = 0;
+                    ++chunks;
+                    chunks_asked += due ? u64{1} : u64{0};
+                }
+                if (!due) {
+                    continue;
+                }
+                if (stop.stop_requested()) {
+                    return;
+                }
+                const size_t page = (std::max)(first_page, chunk * ChunkPages);
+                const size_t count = (std::min)(end_page, (chunk + 1) * ChunkPages) - page;
+                {
+                    // Map and Unmap write these entries under this lock. An entry that is stale
+                    // by the time it is used names memory WarmBacking looks up again itself.
+                    std::scoped_lock lk(mapping_guard);
+                    for (size_t i = 0; i < count; ++i) {
+                        const u32 physical = tracked_entries[page + i].compressed_physical_ptr;
+                        const size_t backing_page = size_t{physical} - 1;
+                        const bool skip =
+                            physical == 0 ||
+                            (backing_page / 64 < known.size() &&
+                             ((known[backing_page / 64] >> (backing_page % 64)) & 1) != 0);
+                        addresses[i] = skip ? VAddr{0} : ExtractCPUBacking(page + i).second;
+                    }
+                }
+                for (size_t i = 0; i < count;) {
+                    if (addresses[i] == 0) {
+                        ++i;
+                        continue;
+                    }
+                    size_t run = 1;
+                    while (i + run < count &&
+                           addresses[i + run] == addresses[i + run - 1] + Memory::LICHII_PAGESIZE) {
+                        ++run;
+                    }
+                    const Common::HostMemory::WarmStats part =
+                        buffer.WarmBacking(addresses[i], run * Memory::LICHII_PAGESIZE, known);
+                    found.asked += part.asked;
+                    found.resident += part.resident;
+                    found.touched += part.touched;
+                    found.raced += part.raced;
+                    // Pages left for later because of a remap are asked about in the next pass.
+                    chunk_changed = chunk_changed || part.touched != 0 || part.raced != 0;
+                    chunk_read += part.touched;
+                    i += run;
+                }
+            }
+        }
+        close_chunk();
+        const Clock::time_point now = Clock::now();
+        const double pass_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        total.asked += found.asked;
+        total.resident += found.resident;
+        total.touched += found.touched;
+        total.raced += found.raced;
+        total_ms += pass_ms;
+        ++recent_passes;
+        recent_asked += found.asked;
+        recent_ms += pass_ms;
+        interval = found.touched >= BusyPages ? ShortWait : (std::min)(interval * 2, LongWait);
+        // At most every 5 s while pages are read ahead, every 30 s otherwise: the running cost
+        // shows in the figures since the last line.
+        const bool read_more = total.touched != logged_touched;
+        if (recent_asked != 0 && now - logged_at >= (read_more ? 5s : 30s)) {
+            logged_touched = total.touched;
+            logged_at = now;
+            LOG_INFO(HW_Memory,
+                     "Warm view: {} passes, {} pages asked about, {} already resident through the "
+                     "backing, {} read ahead, {} left for a later pass, {:.1f} ms in all; since "
+                     "the last line {} passes, {} asked about, {:.1f} ms; last pass {} of {} "
+                     "chunks, {:.1f} ms, next wait {} ms",
+                     pass, total.asked, total.resident, total.touched, total.raced, total_ms,
+                     recent_passes, recent_asked, recent_ms, chunks_asked, chunks, pass_ms,
+                     interval.count());
+            recent_passes = 0;
+            recent_asked = 0;
+            recent_ms = 0.0;
+        }
+    }
+#endif
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::BindInterface(DeviceInterface* device_inter_) {
     device_inter = device_inter_;
 }
@@ -389,6 +620,21 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
     }
+    if (WarmViewEnabled()) {
+        const auto pages =
+            boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages);
+        impl->warm_pages.add(pages);
+        impl->warm_fresh.add(pages);
+        if (!warm_thread.joinable()) {
+            warm_thread = std::jthread{[this](std::stop_token stop) {
+                try {
+                    WarmMappedMemory(stop);
+                } catch (const std::bad_alloc&) {
+                    LOG_WARNING(HW_Memory, "Out of memory, warm view stopped");
+                }
+            }};
+        }
+    }
 }
 
 template <typename Traits>
@@ -432,6 +678,10 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         }
     }
     translation_generation.fetch_add(1, std::memory_order_release);
+    if (WarmViewEnabled()) {
+        impl->warm_pages.subtract(
+            boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages));
+    }
 }
 
 template <typename Traits>

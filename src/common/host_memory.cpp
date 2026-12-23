@@ -55,6 +55,7 @@
 #endif // ^^^ POSIX ^^^
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -235,6 +236,7 @@ public:
 
     void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms) {
         std::unique_lock lock{placeholder_mutex};
+        BumpGenerations(virtual_offset, length);
         if (!IsNiechePlaceholder(virtual_offset, length)) {
             Split(virtual_offset, length);
         }
@@ -248,6 +250,7 @@ public:
 
     void Unmap(size_t virtual_offset, size_t length) {
         std::scoped_lock lock{placeholder_mutex};
+        BumpGenerations(virtual_offset, length);
 
         // Unmap until there are no more placeholders
         while (UnmapOnePlaceholder(virtual_offset, length)) {
@@ -296,8 +299,9 @@ public:
     };
 
     /// Appends the mapped parts of [virtual_offset, virtual_offset + length) with the backing
-    /// offsets they map, looked up under one lock.
-    void FindBackingRuns(size_t virtual_offset, size_t length, std::vector<BackingRun>& runs) {
+    /// offsets they map, looked up under one lock. Returns the range's RangeGeneration as of that
+    /// look-up.
+    u64 FindBackingRuns(size_t virtual_offset, size_t length, std::vector<BackingRun>& runs) {
         const size_t virtual_end = virtual_offset + length;
         std::scoped_lock lock{placeholder_mutex};
         auto [it, end] = placeholders.equal_range({virtual_offset, virtual_end});
@@ -310,6 +314,17 @@ public:
             const size_t run_end = (std::min)(it->upper(), virtual_end);
             runs.push_back({begin, run_end - begin, host_pointer_it->second + begin - it->lower()});
         }
+        return RangeGenerationLocked(virtual_offset, length);
+    }
+
+    /// Changes with every Map or Unmap call for memory in [virtual_offset, virtual_offset +
+    /// length), counted before the call changes any view: while it stays the same, the runs
+    /// FindBackingRuns returned for the range are still what its views map. (An Unmap of other
+    /// memory in the same view takes this range's pages away and maps them again, to the same
+    /// backing.) Calls elsewhere can change it too, never the other way round.
+    [[nodiscard]] u64 RangeGeneration(size_t virtual_offset, size_t length) {
+        std::scoped_lock lock{placeholder_mutex};
+        return RangeGenerationLocked(virtual_offset, length);
     }
 
     const size_t backing_size; ///< Size of the backing memory in bytes
@@ -534,7 +549,40 @@ private:
     PFN_MapViewOfFile3 pfn_MapViewOfFile3{};
     PFN_UnmapViewOfFile2 pfn_UnmapViewOfFile2{};
 
+    /// One count per 2 MiB of the views, 4 GiB apart sharing one: 8 KiB.
+    static constexpr size_t GenerationShift = 21;
+    static constexpr size_t GenerationSlots = 2048;
+
+    /// The slots of [virtual_offset, virtual_offset + length): the first one and how many.
+    static std::pair<size_t, size_t> GenerationSlotsOf(size_t virtual_offset, size_t length) {
+        if (length == 0) {
+            return {0, 0};
+        }
+        const size_t first = virtual_offset >> GenerationShift;
+        const size_t last = (virtual_offset + length - 1) >> GenerationShift;
+        return {first % GenerationSlots, (std::min)(last - first + 1, GenerationSlots)};
+    }
+
+    /// With placeholder_mutex held, before any view of the range changes.
+    void BumpGenerations(size_t virtual_offset, size_t length) {
+        const auto [first, count] = GenerationSlotsOf(virtual_offset, length);
+        for (size_t i = 0; i < count; ++i) {
+            ++view_generations[(first + i) % GenerationSlots];
+        }
+    }
+
+    /// With placeholder_mutex held.
+    u64 RangeGenerationLocked(size_t virtual_offset, size_t length) const {
+        const auto [first, count] = GenerationSlotsOf(virtual_offset, length);
+        u64 sum = 0;
+        for (size_t i = 0; i < count; ++i) {
+            sum += view_generations[(first + i) % GenerationSlots];
+        }
+        return sum;
+    }
+
     std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
+    std::array<u32, GenerationSlots> view_generations{};          ///< Under placeholder_mutex
     std::shared_mutex protect_mutex;
     std::vector<ProtectionRun> kept_protections;
     boost::icl::separate_interval_set<size_t> placeholders;       ///< Mapped placeholders
@@ -1204,6 +1252,7 @@ void HostMemory::HintCold(size_t physical_offset, size_t length,
 
 namespace {
 std::atomic<u64> g_zero_filled_bytes{};
+std::atomic<u64> g_warmed_pages{};
 
 [[maybe_unused]] bool IsZeroPage(const u8* page) {
     // Stops at the first non-zero line. Read whole, the ~6 GB of resident guest pages took
@@ -1229,6 +1278,110 @@ u64 HostMemory::ZeroFilledBytes() noexcept {
 
 u64 HostMemory::MappedBytes() noexcept {
     return g_mapped_bytes.load(std::memory_order_relaxed);
+}
+
+u64 HostMemory::WarmedPages() noexcept {
+    return g_warmed_pages.load(std::memory_order_relaxed);
+}
+
+HostMemory::WarmStats HostMemory::WarmBacking([[maybe_unused]] size_t virtual_offset,
+                                              [[maybe_unused]] size_t length,
+                                              [[maybe_unused]] std::span<u64> known) const {
+    WarmStats stats{};
+#ifdef _WIN32
+    if (length == 0 || backing_base == nullptr || virtual_base == nullptr || !impl ||
+        virtual_offset > virtual_size || length > virtual_size - virtual_offset) {
+        return stats;
+    }
+    // Asking whether a page is resident never faults, and the only read is through the backing,
+    // which stays mapped for as long as this object lives: a guest thread can unmap, remap or
+    // protect the views meanwhile. The pages a batch found to read are left for later when one
+    // mapped or unmapped memory of the batch between the look-up of its views and the answer for
+    // them: only then can a view page have been resident for other memory than the look-up
+    // named, memory that may never have been touched.
+    constexpr size_t BatchPages = 256;
+    const auto view_begin = reinterpret_cast<uintptr_t>(impl->virtual_base);
+    const auto backing_begin = reinterpret_cast<uintptr_t>(backing_base);
+    const HANDLE process = GetCurrentProcess();
+    const auto set_known = [known](size_t page) {
+        if (page / 64 < known.size()) {
+            known[page / 64] |= u64{1} << (page % 64);
+        }
+    };
+    std::vector<Impl::BackingRun> runs;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, BatchPages> backing_info;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, BatchPages> view_info;
+    std::array<size_t, BatchPages> pages; // Backing page numbers
+    const size_t begin = AlignDown(virtual_offset + virtual_base_offset, PageAlignment);
+    const size_t end = AlignUp(virtual_offset + virtual_base_offset + length, PageAlignment);
+    for (size_t offset = begin; offset < end; offset += BatchPages * PageAlignment) {
+        runs.clear();
+        const size_t batch_length = (std::min)(BatchPages * PageAlignment, end - offset);
+        const u64 generation = impl->FindBackingRuns(offset, batch_length, runs);
+        size_t count = 0;
+        for (const auto& run : runs) {
+            for (size_t run_offset = 0; run_offset < run.length && count < BatchPages;
+                 run_offset += PageAlignment) {
+                const size_t backing_offset = run.backing_offset + run_offset;
+                if (backing_offset >= backing_size) {
+                    break;
+                }
+                backing_info[count].VirtualAddress =
+                    reinterpret_cast<PVOID>(backing_begin + backing_offset);
+                view_info[count].VirtualAddress =
+                    reinterpret_cast<PVOID>(view_begin + run.virtual_offset + run_offset);
+                pages[count] = backing_offset / PageAlignment;
+                ++count;
+            }
+        }
+        if (count == 0) {
+            continue;
+        }
+        stats.asked += count;
+        if (!K32QueryWorkingSetEx(process, backing_info.data(),
+                                  static_cast<DWORD>(count * sizeof(backing_info[0])))) {
+            continue;
+        }
+        size_t absent = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (backing_info[i].VirtualAttributes.Valid) {
+                set_known(pages[i]);
+                ++stats.resident;
+                continue;
+            }
+            view_info[absent].VirtualAddress = view_info[i].VirtualAddress;
+            pages[absent] = pages[i];
+            ++absent;
+        }
+        if (absent == 0 ||
+            !K32QueryWorkingSetEx(process, view_info.data(),
+                                  static_cast<DWORD>(absent * sizeof(view_info[0])))) {
+            continue;
+        }
+        size_t wanted = 0;
+        for (size_t i = 0; i < absent; ++i) {
+            if (view_info[i].VirtualAttributes.Valid) {
+                pages[wanted] = pages[i];
+                ++wanted;
+            }
+        }
+        if (wanted == 0) {
+            continue;
+        }
+        if (impl->RangeGeneration(offset, batch_length) != generation) {
+            stats.raced += wanted;
+            continue;
+        }
+        for (size_t i = 0; i < wanted; ++i) {
+            static_cast<void>(*reinterpret_cast<const volatile u8*>(backing_begin +
+                                                                   pages[i] * PageAlignment));
+            set_known(pages[i]);
+            ++stats.touched;
+        }
+    }
+    g_warmed_pages.fetch_add(stats.touched, std::memory_order_relaxed);
+#endif
+    return stats;
 }
 
 std::pair<size_t, size_t> HostMemory::TrimZeroPages(std::stop_token stop) const {

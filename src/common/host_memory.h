@@ -8,6 +8,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <utility>
 #include "common/common_funcs.h"
@@ -72,6 +73,24 @@ public:
     /// Windows: resident pages of guest memory (backing and its views) that hold only zeros leave
     /// the working set, like HintCold. Returns {resident bytes looked at, bytes trimmed}.
     std::pair<size_t, size_t> TrimZeroPages(std::stop_token stop = {}) const;
+
+    struct WarmStats {
+        u64 asked{};    ///< Pages looked up in the working set
+        u64 resident{}; ///< Already resident through the backing
+        u64 touched{};  ///< Resident through their view only: read through the backing
+        u64 raced{};    ///< Found to read but left alone: their memory was mapped or unmapped
+                        ///< during the look-up
+    };
+    /// Windows: the first read of a page through the backing takes a page fault even when the
+    /// guest has the page resident through its view. For the views at [virtual_offset,
+    /// virtual_offset + length), reads one byte of each backing page whose view page is resident,
+    /// so that a later reader does not fault on it. Pages that are resident through neither are
+    /// left alone: reading those would give untouched memory RAM. known gets a bit set per backing
+    /// page found or made resident, for a caller that skips those next time.
+    WarmStats WarmBacking(size_t virtual_offset, size_t length, std::span<u64> known) const;
+
+    /// Pages WarmBacking has read since start: one page fault each, taken by its caller's thread.
+    static u64 WarmedPages() noexcept;
 
     /// Bytes ClearBackingRegion has filled with zeros (memset) since start.
     static u64 ZeroFilledBytes() noexcept;
