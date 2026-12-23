@@ -150,8 +150,8 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
     if (ok) {
         for (const auto& [cbuf_index, cbuf_offset] : null_pointer_slots) {
             if (cbuf_index >= 8 || cbuf_offset > 0xffffU) {
-                ok = false;
-                break;
+                // Past what a launch binds: PipelineCache::StaleNullPointerSlot skips it too
+                continue;
             }
             schema.null_slots[schema.null_count++] = NullPointerSlot{
                 .cbuf_index = static_cast<u8>(cbuf_index),
@@ -195,6 +195,9 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
                                        desc.indirect_offset != ~0U
                                            ? fmt::format("+{:#x}", desc.indirect_offset)
                                            : "");
+            }
+            for (const auto& [cbuf_index, cbuf_offset] : null_pointer_slots) {
+                buffers += fmt::format(" null c{}[{:#x}]", cbuf_index, cbuf_offset);
             }
             LOG_INFO(HW_GPU, "Shader {:#x} can't be placed ({}), {} null slots:{}", code_addr,
                      Nx2WriterStats::why_names[static_cast<size_t>(schema.why)],
