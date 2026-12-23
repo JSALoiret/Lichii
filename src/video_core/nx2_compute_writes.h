@@ -97,9 +97,19 @@ inline void InvalidateAll() noexcept {
 [[nodiscard]] inline bool PlaceGlobalStores() noexcept {
     static const bool place = [] {
         const char* const value = std::getenv("LICHII_PLACE_GLOBAL_STORES");
-        return value != nullptr && value[0] == '1';
+        return value != nullptr && (value[0] == '1' || value[0] == '2');
     }();
     return place;
+}
+
+/// LICHII_PLACE_GLOBAL_STORES=2, to measure only: a buffer whose pointer can't be read yet is taken
+/// as not overlapping any list. Not safe to play with.
+[[nodiscard]] inline bool IgnoreUnreadPointers() noexcept {
+    static const bool ignore = [] {
+        const char* const value = std::getenv("LICHII_PLACE_GLOBAL_STORES");
+        return value != nullptr && value[0] == '2';
+    }();
+    return ignore;
 }
 
 /// Forgets the shaders whose code starts in one of the ranges (device addresses).

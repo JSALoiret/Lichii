@@ -2783,6 +2783,15 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
     const std::array<u32, 3> grid{qmd[12], qmd[13] & 0xffff, qmd[14] & 0xffff};
     const bool use_auto_mark = Settings::values.native_compute_write_mark.GetValue() ==
                                Settings::NativeComputeWriteMark::Auto;
+    const auto unread = [&](const auto& slot, GPUVAddr address, const char* what) {
+        if (static u32 logged{}; VideoCommon::Nx2WriterStats::Enabled() && logged < 60) {
+            ++logged;
+            LOG_INFO(HW_GPU, "Shader {:#x}: c{}[{:#x}]+{:#x}, {} at {:#x} can't be read yet",
+                     code_addr, slot.cbuf_index, slot.cbuf_offset, slot.indirect_offset, what,
+                     address);
+        }
+        return VideoCommon::Nx2ComputeWrites::IgnoreUnreadPointers();
+    };
     for (u8 i = 0; i < schema.count; ++i) {
         const auto& slot = schema.slots[i];
         if (((cbuf_mask >> slot.cbuf_index) & 1U) == 0) {
@@ -2817,6 +2826,9 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         if (slot.indirect_offset != ~0U) {
             u64 holder{};
             if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, &holder, sizeof(holder))) {
+                if (unread(slot, ptr_addr, "constant")) {
+                    continue;
+                }
                 return unplaced(Why::ConstantRead);
             }
             if (holder == 0) {
@@ -2827,6 +2839,9 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         std::array<u64, 2> desc_words{};
         if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, desc_words.data(),
                                        sizeof(desc_words))) {
+            if (unread(slot, ptr_addr, slot.indirect_offset != ~0U ? "table" : "constant")) {
+                continue;
+            }
             return unplaced(Why::ConstantRead);
         }
         const GPUVAddr ssbo_addr = desc_words[0];
