@@ -803,6 +803,15 @@ public:
     /// split's back ran the work before the last host-level wait (GpuSplit::WaitForSync).
     /// With `pending_tick`, a copy the GPU has not finished returns Pending and sets the tick
     /// instead of waiting for it.
+    /// The front: the copy that holds the `size` GPU-written bytes at `device_addr`, current but not
+    /// known done: its buffer, their offset in it and the host GPU tick that completes it.
+    struct Nx2ListCopyPlace {
+        decltype(std::declval<Runtime&>().DownloadStagingBuffer(size_t{}, true).buffer) buffer;
+        u64 offset;
+        u64 tick;
+    };
+    std::optional<Nx2ListCopyPlace> Nx2FindListCopy(DAddr device_addr, u32 size);
+
     Nx2ListRead Nx2ReadListCopy(DAddr device_addr, std::span<u8> out, bool past_sync,
                                 u64* pending_tick = nullptr);
     /// Front thread, the split drained: the command list page was flushed to guest memory.

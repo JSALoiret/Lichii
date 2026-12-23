@@ -3265,6 +3265,10 @@ public:
     /// registers and sends the register writes to the back thread.
     void FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                          u32 argument, bool is_last_call);
+    /// The front, at the first parameter of a call of macro method `method` with two parameters:
+    /// whether the call only moves the first to the vertex count and the second to the first
+    /// vertex, and so may run without knowing them (Nx2ListIndirect::DrawWord).
+    bool FrontMovesDrawWords(Core::System& system, VideoCommon::GpuSplit& split, u32 method);
     void FrontCallIncreasing(Core::System& system, VideoCommon::GpuSplit& split, u32 start_method,
                              const u32* arguments, u32 count, u32 method_count);
     void FrontCallMacroDirect(Core::System& system, VideoCommon::GpuSplit& split, u32 method,

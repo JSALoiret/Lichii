@@ -5,6 +5,7 @@
 
 #include "common/common_types.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/nx2_list_indirect.h"
 #include "video_core/renderer_vulkan/quad_index_table.h"
 
 namespace Vulkan {
@@ -30,6 +31,9 @@ struct DrawParams {
         .first_index = is_indexed ? draw_state.index_buffer.first : 0,
         .is_indexed = is_indexed,
     };
+    if (Tegra::Nx2ListIndirect::IsDrawWord(params.num_vertices)) {
+        return params;
+    }
     // 6 triangle vertices per quad, base vertex is part of the index
     // See BindQuadIndexBuffer for more details
     const bool is_strip = draw_state.topology == Topology::QuadStrip;

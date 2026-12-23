@@ -38,6 +38,7 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/kepler_memory.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/surface.h"
 #include "video_core/textures/decoders.h"
@@ -1597,6 +1598,9 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
                 past_sync = true;
                 where = rasterizer->ReadGpuWrittenCommandList(*device, part, true, pending_tick);
             }
+            if (where == GpuWrittenList::Pending && TakeDrawWords(*device, count)) {
+                return true;
+            }
             if (where == GpuWrittenList::Pending) {
                 // The copy is still on the GPU: the channel waits for it without blocking the
                 // others (Step parses this entry again once IsGpuTickDone).
@@ -1638,6 +1642,31 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
         }
         chunk = chunk_end;
     }
+    return true;
+}
+
+bool DmaPusher::TakeDrawWords(DAddr device_addr, u32 count) {
+    if (!VideoCommon::LichiiTune::mesh_indirect.load(std::memory_order_relaxed) || count != 2 ||
+        command_resume_offset != 0 || dma_state.method_count != count ||
+        dma_state.method < MacroRegistersStart || (dma_state.method & 1) != 0 ||
+        subchannels[dma_state.subchannel] == nullptr ||
+        subchannel_type[dma_state.subchannel] != Engines::EngineTypes::Maxwell3D) {
+        return false;
+    }
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (!split.Active() || !split.FrontMacros()) {
+        return false;
+    }
+    auto* const engine = static_cast<Engines::Maxwell3D*>(subchannels[dma_state.subchannel]);
+    if (!engine->FrontMovesDrawWords(system, split, dma_state.method)) {
+        return false;
+    }
+    const std::optional<u32> word = rasterizer->Nx2TakeDrawWord(device_addr);
+    if (!word) {
+        return false;
+    }
+    command_headers[0].argument = *word;
+    command_headers[1].argument = 0; // The first group, which no task/mesh draw uses here
     return true;
 }
 

@@ -303,6 +303,10 @@ public:
     /// Takes a complete compute macro call's GPU-written parameters as slot placeholders when
     /// a tagged dry run proves the front can leave their values to the host GPU.
     bool TakeGpuWrittenListWords(const CommandListHeader& header);
+    /// Takes the two GPU-written words of a task/mesh draw at `device_addr`, whose copy the host
+    /// GPU is still making, as a draw word (Nx2ListIndirect::DrawWord): the draw reads its group
+    /// count from the copy. Fills command_headers.
+    bool TakeDrawWords(DAddr device_addr, u32 count);
     /// Brings command list words the GPU wrote (still only in host buffers) to guest memory.
     bool FlushGpuWrittenCommands(GPUVAddr address, size_t size);
     /// A safe read of a command list on the split's front: the GPU-written list tracking follows

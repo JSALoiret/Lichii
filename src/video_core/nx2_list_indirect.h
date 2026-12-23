@@ -75,6 +75,22 @@ static_assert(Placeholder(0, 0) != 0 && (Placeholder(0, 1) & 0xFFFF) != 0 &&
     return max_width >= (is_moltenvk ? 0x40000000U : 0x7fffffffU) ? 4 : 2;
 }
 
+/// Task/mesh draws (3D macro 0xe62 of Ocarina of Time): the culling writes a draw's group count and
+/// first group, which the macro only moves to the vertex buffer registers. The value the front
+/// carries for the count of draw word `index`: the draw takes it indirectly from the copy of the
+/// list made after its writer. No real draw has this many groups.
+inline constexpr u32 DrawWordCount = 4096;
+inline constexpr u32 DrawWordMagic = 0xF1AC0000U;
+[[nodiscard]] constexpr u32 DrawWord(u32 index) {
+    return DrawWordMagic | index;
+}
+[[nodiscard]] constexpr bool IsDrawWord(u32 value) {
+    return (value & ~(DrawWordCount - 1)) == DrawWordMagic;
+}
+[[nodiscard]] constexpr u32 DrawWordIndex(u32 value) {
+    return value & (DrawWordCount - 1);
+}
+
 /// The slot whose three words a QMD's grid (words 12-14) is, if it is one.
 [[nodiscard]] constexpr std::optional<u32> GridSlot(u32 x, u32 y, u32 z) {
     if (!IsPlaceholder(x) || x != Placeholder(PlaceholderSlot(x), 0)) {

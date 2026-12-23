@@ -37,6 +37,10 @@ inline std::atomic<s64> front_poll_us{EnvInt("LICHII_FRONT_POLL_US", 500)};
 /// (LICHII_IDLE_US).
 inline std::atomic<s64> idle_us{EnvInt("LICHII_IDLE_US", 100)};
 
+/// A task/mesh draw whose group count the host GPU wrote takes it from host GPU memory: the front
+/// does not wait for it (LICHII_MESH_INDIRECT).
+inline std::atomic<bool> mesh_indirect{EnvInt("LICHII_MESH_INDIRECT", 0) != 0};
+
 /// Runs the load of "Force maximum clocks" (TurboMode) when that setting is on.
 inline std::atomic<bool> turbo{true};
 

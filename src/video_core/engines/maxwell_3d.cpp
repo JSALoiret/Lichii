@@ -2550,6 +2550,59 @@ void Maxwell3D::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontState& 
     }
 }
 
+bool Maxwell3D::FrontMovesDrawWords(Core::System& system, VideoCommon::GpuSplit& split,
+                                    u32 method) {
+    auto& fs = Front(system, split);
+    if (method < MacroRegistersStart || fs.executing_macro != 0 || !fs.parameters.empty()) {
+        return false; // Not a call's first parameter
+    }
+    auto& engine = GetNativeMacroEngine();
+    const auto positions = GetNativeMacroPositions();
+    const u32 start = positions[((method - MacroRegistersStart) >> 1) % positions.size()];
+    // The answer depends on the code alone: a call that reads a register or the data RAM is no.
+    struct Known {
+        const void* engine{};
+        u64 generation{};
+        u32 start{};
+        bool moves{};
+    };
+    static thread_local Known known;
+    const u64 generation = static_cast<u64>(engine.native_code_generation);
+    if (known.engine == &engine && known.generation == generation && known.start == start) {
+        return known.moves;
+    }
+    static thread_local std::vector<TuringMacroInterpreter::Decoded> decoded;
+    static thread_local Nx2ListIndirect::TaggedRun run;
+    decoded.clear();
+    constexpr std::array<u32, 2> words{0xF1AC0001U, 0xF1AC0002U};
+    constexpr std::array<u8, 2> tagged{1, 1};
+    bool reads = false;
+    const auto read = [&reads](u32) {
+        reads = true;
+        return std::pair<u32, bool>{0U, false};
+    };
+    Nx2ListIndirect::RunTagged(engine.native_code, start, words, tagged, read, read, decoded, run);
+    bool moves = run.status == Nx2ListIndirect::TaggedRun::Outcome::Done && !reads &&
+                 run.consumed == words.size() && run.data_ram.empty();
+    u32 counts = 0;
+    for (const auto& emit : run.emits) {
+        if (!emit.tagged) {
+            moves &= emit.address != MAXWELL3D_REG_INDEX(vertex_buffer.count);
+        } else if (emit.address == MAXWELL3D_REG_INDEX(vertex_buffer.count)) {
+            moves &= emit.value == words[0];
+            ++counts;
+        } else {
+            moves &= emit.address == MAXWELL3D_REG_INDEX(vertex_buffer.first) &&
+                     emit.value == words[1];
+        }
+    }
+    moves &= counts == 1;
+    LOG_INFO(HW_GPU, "Macro {:#x} at {:#x}: {} its two words to a draw", method, start,
+             moves ? "only moves" : "does more than move");
+    known = {&engine, generation, start, moves};
+    return moves;
+}
+
 void Maxwell3D::FrontCallMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                                 u32 argument, bool is_last_call) {
     auto& fs = Front(system, split);

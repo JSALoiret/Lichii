@@ -2245,6 +2245,10 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
             }
         }
     }
+    if (Tegra::Nx2ListIndirect::IsDrawWord(params.num_vertices) && pipeline != nullptr &&
+        !pipeline->IsMeshPipeline()) [[unlikely]] {
+        return lend(Reason::NotBuilt); // Draw refuses it
+    }
     if (pipeline == nullptr || !pipeline->CanUnlend() ||
         (pipeline->IsMeshPipeline() && (!unlend_mesh || pipeline->IsEmulatedMesh()))) {
         return lend(pipeline != nullptr && pipeline->IsMeshPipeline() ? Reason::Mesh
@@ -2497,16 +2501,7 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
             if (pipeline.IsEmulatedMesh()) [[unlikely]] {
                 VideoCommon::GpuSplit::Get().NoteUnlentEmulatedMesh();
             } else {
-                scheduler.Record(
-                    [this, groups = draw.params.num_vertices](vk::CommandBuffer cmdbuf) {
-                        if (scheduler.GraphicsPipelineMissing()) {
-                            return;
-                        }
-                        if (VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
-                    return;
-                }
-                cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
-                    });
+                RecordMeshDraw(draw.params.num_vertices);
             }
         } else {
             RecordDirectDraw(scheduler, draw.params, trace_draw_hashes);
@@ -2757,15 +2752,11 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             return;
         }
         if (mesh_draw) {
-            scheduler.Record([this, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf) {
-                if (scheduler.GraphicsPipelineMissing()) {
-                    return;
-                }
-                if (VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
-                    return;
-                }
-                cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
-            });
+            RecordMeshDraw(draw_params.num_vertices);
+            return;
+        }
+        if (Tegra::Nx2ListIndirect::IsDrawWord(draw_params.num_vertices)) [[unlikely]] {
+            LOG_ERROR(Render_Vulkan, "Draw word given to a draw that is no task/mesh draw");
             return;
         }
         RecordDirectDraw(scheduler, draw_params, trace_draw_hashes);
@@ -4774,6 +4765,76 @@ bool RasterizerVulkan::Nx2ListSlotsSupported() const {
                     max_dim[0], max_dim[1], max_dim[2]);
     }
     return fits;
+}
+
+std::optional<u32> RasterizerVulkan::Nx2TakeDrawWord(DAddr addr) {
+    if (!device.IsExtMeshShaderSupported() ||
+        device.GetDispatchLoader().vkCmdDrawMeshTasksIndirectEXT == nullptr) {
+        return std::nullopt;
+    }
+    const auto place = buffer_cache.Nx2FindListCopy(addr, 2 * sizeof(u32));
+    // A copy still in the open submission would be read before it is made: the draw reads it in
+    // its submission's upload commands.
+    if (!place || place->buffer == VK_NULL_HANDLE || !scheduler.IsSubmitted(place->tick)) {
+        return std::nullopt;
+    }
+    const u32 index = next_draw_word++ % Tegra::Nx2ListIndirect::DrawWordCount;
+    draw_words[index] = {place->buffer, place->offset};
+    if (static u64 taken = 0; (++taken & 0x1fff) == 1) {
+        LOG_INFO(Render_Vulkan, "Task/mesh group counts left on the host GPU: {}", taken);
+    }
+    return Tegra::Nx2ListIndirect::DrawWord(index);
+}
+
+void RasterizerVulkan::RecordMeshDraw(u32 groups) {
+    if (!Tegra::Nx2ListIndirect::IsDrawWord(groups)) {
+        scheduler.Record([this, groups](vk::CommandBuffer cmdbuf) {
+            if (scheduler.GraphicsPipelineMissing() ||
+                VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
+                return;
+            }
+            cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
+        });
+        return;
+    }
+    static constexpr VkDeviceSize Stride = 16;
+    if (!draw_word_args) {
+        draw_word_args = memory_allocator.CreateBuffer(
+            VkBufferCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .size = Tegra::Nx2ListIndirect::DrawWordCount * Stride,
+                .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .queueFamilyIndexCount = 0,
+                .pQueueFamilyIndices = nullptr,
+            },
+            MemoryUsage::DeviceLocal);
+        // Every group count y and z is 1; each draw's x is copied in before the draw.
+        scheduler.RecordUploadBuffer([dst = *draw_word_args](vk::CommandBuffer cmdbuf) {
+            static constexpr VkMemoryBarrier FILL_BARRIER{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            };
+            cmdbuf.FillBuffer(dst, 0, VK_WHOLE_SIZE, 1);
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, FILL_BARRIER);
+        });
+    }
+    const u32 index = Tegra::Nx2ListIndirect::DrawWordIndex(groups);
+    const VkDeviceSize args = index * Stride;
+    const VkBufferCopy copy{draw_words[index].offset, args, sizeof(u32)};
+    scheduler.RecordUpload(draw_words[index].buffer, *draw_word_args, std::span{&copy, 1});
+    scheduler.Record([this, buffer = *draw_word_args, args](vk::CommandBuffer cmdbuf) {
+        if (scheduler.GraphicsPipelineMissing() ||
+            VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
+            return;
+        }
+        cmdbuf.DrawMeshTasksIndirectEXT(buffer, args, 1, static_cast<u32>(Stride));
+    });
 }
 
 std::optional<u32> RasterizerVulkan::Nx2AcquireListSlot() {

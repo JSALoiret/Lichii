@@ -170,6 +170,12 @@ public:
     [[nodiscard]] virtual bool Nx2ListSlotsSupported() const {
         return false;
     }
+    /// The front, at the two GPU-written words at `addr` of a task/mesh draw (group count, first
+    /// group) whose copy the host GPU is still making: the draw word (Nx2ListIndirect::DrawWord)
+    /// a draw takes the count from on the host GPU, if it can.
+    [[nodiscard]] virtual std::optional<u32> Nx2TakeDrawWord([[maybe_unused]] DAddr addr) {
+        return std::nullopt;
+    }
     /// Any thread: a slot nobody holds, held for the caller; none while every slot is held.
     [[nodiscard]] virtual std::optional<u32> Nx2AcquireListSlot() {
         return std::nullopt;

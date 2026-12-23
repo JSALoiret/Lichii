@@ -4947,7 +4947,9 @@ bool BufferCache<P>::Nx2CopyListPages(u64 tick, bool batch_compute) {
         std::scoped_lock lock{nx2_list_mutex};
         Nx2ListPage& entry = page_state ? *page_state : nx2_list_pages[page];
         if (entry.copy && !open_copy) {
-            nx2_retired_list_copies.emplace_back(entry.copy_tick, std::move(*entry.copy));
+            // Draws recorded up to now may read it (Nx2FindListCopy), not only its own copy.
+            nx2_retired_list_copies.emplace_back((std::max)(entry.copy_tick, tick + 1),
+                                                 std::move(*entry.copy));
         }
         entry.copy = staging;
         entry.copy_writes = entry.writes;
@@ -5076,7 +5078,9 @@ bool BufferCache<P>::Nx2PlayUnlentListCopies(std::span<const Nx2UnlentListCopy<H
         std::scoped_lock lock{nx2_list_mutex};
         Nx2ListPage& entry = page_state ? *page_state : nx2_list_pages[req.page];
         if (entry.copy && !open_copy) {
-            nx2_retired_list_copies.emplace_back(entry.copy_tick, std::move(*entry.copy));
+            // Draws recorded up to now may read it (Nx2FindListCopy), not only its own copy.
+            nx2_retired_list_copies.emplace_back((std::max)(entry.copy_tick, tick + 1),
+                                                 std::move(*entry.copy));
         }
         entry.copy = staging;
         entry.copy_writes = req.writes;
@@ -5100,6 +5104,25 @@ bool BufferCache<P>::Nx2PlayUnlentListCopies(std::span<const Nx2UnlentListCopy<H
         return true;
     });
     return recorded;
+}
+
+template <class P>
+auto BufferCache<P>::Nx2FindListCopy(DAddr device_addr, u32 size)
+    -> std::optional<Nx2ListCopyPlace> {
+    constexpr DAddr page_size = DAddr{1} << Tegra::Nx2WrittenPageBits;
+    const DAddr page = device_addr & ~(page_size - 1);
+    const u64 offset = device_addr - page;
+    std::scoped_lock lock{nx2_list_mutex};
+    const auto it = nx2_list_pages.find(page);
+    if (it == nx2_list_pages.end()) {
+        return std::nullopt;
+    }
+    const Nx2ListPage& entry = it->second;
+    if (!entry.copy || entry.copy_writes != entry.writes || offset < entry.copy_begin ||
+        offset + size > entry.copy_end) {
+        return std::nullopt;
+    }
+    return Nx2ListCopyPlace{entry.copy->buffer, entry.copy->offset + offset, entry.copy_tick};
 }
 
 template <class P>

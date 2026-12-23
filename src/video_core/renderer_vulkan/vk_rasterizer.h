@@ -20,6 +20,7 @@
 #include "common/dkb_cpu_trace.h"
 #include "common/dkb_frame_trace.h"
 #include "common/unique_function.h"
+#include "video_core/nx2_list_indirect.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -134,6 +135,7 @@ public:
     void NoteGpuWrittenCommandListSynced(DAddr page) override;
     void FlushGpuWrittenCommandListPages(std::span<const DAddr> pages) override;
     bool Nx2ListSlotsSupported() const override;
+    std::optional<u32> Nx2TakeDrawWord(DAddr addr) override;
     std::optional<u32> Nx2AcquireListSlot() override;
     void Nx2ReleaseListSlot(u32 slot) override;
     void Nx2SnapshotListWords(DAddr device_addr, u32 count, u32 slot) override;
@@ -624,6 +626,18 @@ private:
     /// Configure can submit (an ASTC decode, a full descriptor buffer ring), so the tick when
     /// they were requested may be older than the submission that writes them.
     boost::container::small_vector<StagingBufferRef, 4> mesh_draw_buffers;
+
+    /// Records the task/mesh draw of `groups` groups, or of as many as the draw word it is says.
+    void RecordMeshDraw(u32 groups);
+    /// Where each draw word's group count is (Nx2TakeDrawWord): the front fills an entry before it
+    /// queues the draw that reads it. An entry is used again DrawWordCount draws later.
+    struct DrawWordPlace {
+        VkBuffer buffer;
+        VkDeviceSize offset;
+    };
+    std::array<DrawWordPlace, Tegra::Nx2ListIndirect::DrawWordCount> draw_words{};
+    u32 next_draw_word{};
+    vk::Buffer draw_word_args; ///< VkDrawMeshTasksIndirectCommandEXT every 16 bytes, by draw word
     bool mesh_arena_used{};
     bool mesh_chunking_logged{};
     bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
