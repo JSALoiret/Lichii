@@ -4887,6 +4887,8 @@ void RasterizerVulkan::Nx2ReadListSlots(std::span<const u32> slots, std::span<u3
 }
 
 void RasterizerVulkan::Nx2CheckListSlot(u32 slot, std::span<const u32> words) {
+    // The check records commands: GPURender's, as the scheduler is its own.
+    RENDER_LEND(Nx2CheckListSlot(slot, words))
     buffer_cache_runtime.Nx2Slots().CheckSnapshot(slot, words);
 }
 

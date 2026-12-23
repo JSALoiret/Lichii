@@ -330,6 +330,11 @@ void Nx2ListSlots::CheckDispatch(u32 slot) {
     if (words[0] >> (width_bytes == 2 ? 16 : 31)) {
         Stats::Count(Stats::Get().wide_grids);
     }
+    auto& widest = Stats::Get().widest_grid;
+    const u32 side = std::max({grid[0], grid[1], grid[2]});
+    if (side > widest.load(std::memory_order_relaxed)) {
+        widest.store(side, std::memory_order_relaxed); // GPURender alone
+    }
     CheckRecord(Stats::Check::Dispatch, slot, *buffer,
                 VkDeviceSize{slot} * SlotBytes + DispatchOffset, Bytes(std::span{grid}));
 }

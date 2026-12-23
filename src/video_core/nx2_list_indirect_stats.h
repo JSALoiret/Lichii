@@ -109,6 +109,7 @@ struct Counters {
     std::atomic<u64> unchecked{}; ///< Comparisons dropped: the check buffer was full
     std::atomic<u64> empty_grids{};
     std::atomic<u64> wide_grids{};
+    std::atomic<u32> widest_grid{}; ///< The most groups a dimension had: Intel takes 65,535
     std::atomic<u32> differences_logged{};
 };
 
@@ -242,9 +243,10 @@ inline void MaybeLog() {
         }
         LOG_INFO(HW_GPU,
                  "list indirect check {:.1f}s: compared {}; unchecked {} | dispatches the old "
-                 "path skips (empty grid) {}, widths over the dispatched bits {}",
+                 "path skips (empty grid) {}, widths over the dispatched bits {}, widest {}",
                  seconds, checks, take(counters.unchecked), take(counters.empty_grids),
-                 take(counters.wide_grids));
+                 take(counters.wide_grids),
+                 counters.widest_grid.load(std::memory_order_relaxed));
     }
     counters.taken.clear();
     counters.kept = {};
