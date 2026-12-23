@@ -122,6 +122,14 @@ static bool IsResident(const void* address) {
     return info.VirtualAttributes.Valid != 0;
 }
 
+// Whether the page is locked in the working set.
+static bool IsLocked(const void* address) {
+    PSAPI_WORKING_SET_EX_INFORMATION info{};
+    info.VirtualAddress = const_cast<void*>(address);
+    REQUIRE(QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info)));
+    return info.VirtualAttributes.Valid != 0 && info.VirtualAttributes.Locked != 0;
+}
+
 TEST_CASE("HostMemory: WarmBacking brings pages in and leaves none locked", "[common]") {
     constexpr size_t Page = 0x1000;
     constexpr size_t Pages = 40; // More than WarmBacking locks in one call
@@ -271,6 +279,196 @@ TEST_CASE("HostMemory: WarmBacking leaves out what a cold hint took out", "[comm
     }
     for (size_t page = 0; page < Pages; ++page) {
         const u8 value = view[page * Page];
+        CHECK(value == static_cast<u8>(page + 1));
+    }
+}
+
+TEST_CASE("HostMemory: HintCold takes out pages that lie in more than one view", "[common]") {
+    constexpr size_t Page = 0x1000;
+    constexpr size_t Pages = 4;
+    constexpr size_t ViewOffset = 0x280000;
+    constexpr size_t BackingOffset = 0x880000;
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    // Two views next to each other over backing pages next to each other: one range for a hint,
+    // but not one the host unlocks in one call.
+    mem.Map(ViewOffset, BackingOffset, 2 * Page, PERMS, HEAP);
+    mem.Map(ViewOffset + 2 * Page, BackingOffset + 2 * Page, 2 * Page, PERMS, HEAP);
+    volatile u8* const view = mem.VirtualBasePointer() + ViewOffset;
+    const u8* const view_pages = mem.VirtualBasePointer() + ViewOffset;
+    const u8* const backing = mem.BackingBasePointer() + BackingOffset;
+    std::vector<u64> known(BACKING_SIZE / Page / 64 + 1);
+
+    for (size_t page = 0; page < Pages; ++page) {
+        view[page * Page] = static_cast<u8>(page + 1);
+    }
+    auto stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+    CHECK(stats.touched == Pages);
+    mem.HintCold(BackingOffset, Pages * Page, ViewOffset);
+    for (size_t page = 0; page < Pages; ++page) {
+        CHECK(!IsResident(view_pages + page * Page));
+        CHECK(!IsResident(backing + page * Page));
+    }
+    stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+    CHECK(stats.asked == Pages);
+    CHECK(stats.touched == 0);
+
+    // The same with a page in the middle that is not mapped any more.
+    mem.Unmap(ViewOffset + Page, Page, HEAP);
+    for (size_t page = 0; page < Pages; ++page) {
+        if (page != 1) {
+            view[page * Page] = static_cast<u8>(page + 1);
+        }
+    }
+    mem.HintCold(BackingOffset, Pages * Page, ViewOffset);
+    for (size_t page = 0; page < Pages; ++page) {
+        if (page != 1) {
+            CHECK(!IsResident(view_pages + page * Page));
+        }
+        CHECK(!IsResident(backing + page * Page));
+    }
+    stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+    CHECK(stats.touched == 0);
+    for (size_t page = 0; page < Pages; ++page) {
+        if (page != 1) {
+            const u8 value = view[page * Page];
+            CHECK(value == static_cast<u8>(page + 1));
+        }
+    }
+}
+
+TEST_CASE("HostMemory: WarmBacking leaves nothing locked and takes nothing out when the host "
+          "refuses to lock",
+          "[common]") {
+    constexpr size_t Page = 0x1000;
+    constexpr size_t Pages = 48;
+    constexpr size_t ResidentBegin = 32; // Pages 32 to 39 are resident through the backing before
+    constexpr size_t ResidentEnd = 40;
+    constexpr size_t ViewOffset = 0x300000;
+    constexpr size_t BackingOffset = 0x900000;
+    constexpr size_t ProbeOffset = 0xa00000; // Backing no view maps
+    constexpr size_t ProbePages = 16;        // As many as WarmBacking locks in one call at first
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    mem.Map(ViewOffset, BackingOffset, Pages * Page, PERMS, HEAP);
+    u8* const view = mem.VirtualBasePointer() + ViewOffset;
+    u8* const backing = mem.BackingBasePointer() + BackingOffset;
+    u8* const probe = mem.BackingBasePointer() + ProbeOffset;
+
+    // What WarmBacking and the checks below rest on: the host reports a locked page as locked,
+    // and a page stays resident when it is unlocked.
+    probe[0] = 1;
+    REQUIRE(VirtualLock(probe, Page) != 0);
+    const bool reported_locked = IsLocked(probe);
+    REQUIRE(VirtualUnlock(probe, Page) != 0);
+    REQUIRE(reported_locked);
+    REQUIRE(!IsLocked(probe));
+    REQUIRE(IsResident(probe));
+
+    // A process may hold fewer pages locked than its minimum working set: with the smallest one
+    // the host takes, 20 pages, it should refuse 16 at once. Put back when this block ends.
+    struct WorkingSetLimits {
+        SIZE_T minimum{};
+        SIZE_T maximum{};
+        DWORD flags{};
+        bool changed{};
+        ~WorkingSetLimits() {
+            if (changed) {
+                SetProcessWorkingSetSizeEx(GetCurrentProcess(), minimum, maximum, flags);
+            }
+        }
+    };
+    SIZE_T minimum_before{};
+    Common::HostMemory::WarmStats stats{};
+    DWORD refusal{};
+    size_t left_locked = 0;
+    const char* skip_reason = nullptr;
+    // Asked about before the limits are put back: putting them back can take pages out.
+    bool locked_after[Pages]{};
+    bool resident_after[Pages]{};
+    std::vector<u64> known(BACKING_SIZE / Page / 64 + 1);
+    {
+        WorkingSetLimits limits;
+        REQUIRE(GetProcessWorkingSetSizeEx(GetCurrentProcess(), &limits.minimum, &limits.maximum,
+                                           &limits.flags) != 0);
+        minimum_before = limits.minimum;
+        if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), 20 * Page, limits.maximum,
+                                        limits.flags)) {
+            SKIP("The minimum working set could not be made smaller");
+        }
+        limits.changed = true;
+
+        // On pages of their own, so that the pages asked about below are as they were.
+        u8* const refused = probe + ProbePages * Page;
+        if (VirtualLock(refused, ProbePages * Page)) {
+            VirtualUnlock(refused, ProbePages * Page);
+            // Not SKIP here: the check below that the minimum is back must still run.
+            skip_reason = "The host locks 16 pages even with the smallest minimum working set";
+        } else {
+            refusal = GetLastError();
+            // The host does not say whether a refused call locked a part of its range.
+            for (size_t page = 0; page < ProbePages; ++page) {
+                if (IsLocked(refused + page * Page)) {
+                    ++left_locked;
+                    VirtualUnlock(refused + page * Page, Page);
+                }
+            }
+
+            // Set up only now: making the minimum working set smaller takes pages out of it.
+            // Every view page resident, and of the backing pages exactly 32 to 39: a read can
+            // bring in pages next to the one read, so the others are taken out again.
+            for (size_t page = 0; page < Pages; ++page) {
+                view[page * Page] = static_cast<u8>(page + 1);
+            }
+            for (size_t page = ResidentBegin; page < ResidentEnd; ++page) {
+                const u8 value = backing[page * Page];
+                REQUIRE(value == static_cast<u8>(page + 1));
+            }
+            VirtualUnlock(backing, ResidentBegin * Page);
+            VirtualUnlock(backing + ResidentEnd * Page, (Pages - ResidentEnd) * Page);
+            for (size_t page = 0; page < Pages; ++page) {
+                REQUIRE(IsResident(view + page * Page));
+                REQUIRE(IsResident(backing + page * Page) ==
+                        (page >= ResidentBegin && page < ResidentEnd));
+            }
+
+            stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+            for (size_t page = 0; page < Pages; ++page) {
+                locked_after[page] = IsLocked(backing + page * Page);
+                resident_after[page] = IsResident(backing + page * Page);
+            }
+        }
+    }
+    SIZE_T minimum_after{};
+    SIZE_T maximum_after{};
+    DWORD flags_after{};
+    REQUIRE(GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum_after, &maximum_after,
+                                       &flags_after) != 0);
+    CHECK(minimum_after == minimum_before);
+    if (skip_reason != nullptr) {
+        SKIP(skip_reason);
+    }
+    // tests -s shows it.
+    SUCCEED("A call for 16 pages was refused with error "
+            << refusal << " and left " << left_locked << " of them locked");
+
+    const size_t wanted = Pages - (ResidentEnd - ResidentBegin);
+    CHECK(stats.asked == Pages);
+    CHECK(stats.resident == ResidentEnd - ResidentBegin);
+    CHECK(stats.touched + stats.refused == wanted);
+    size_t brought_in = 0;
+    for (size_t page = 0; page < Pages; ++page) {
+        CHECK(!locked_after[page]);
+        if (page >= ResidentBegin && page < ResidentEnd) {
+            CHECK(resident_after[page]);
+        } else if (resident_after[page]) {
+            ++brought_in;
+        }
+    }
+    CHECK(brought_in >= stats.touched);
+    CHECK(brought_in <= wanted);
+    for (size_t page = 0; page < Pages; ++page) {
+        const u8 value = backing[page * Page];
         CHECK(value == static_cast<u8>(page + 1));
     }
 }

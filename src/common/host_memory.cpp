@@ -327,6 +327,17 @@ public:
         return RangeGenerationLocked(virtual_offset, length);
     }
 
+    /// The part of [virtual_offset, virtual_end) that lies in the first view reaching into it,
+    /// as {begin, end}; {virtual_end, virtual_end} when no view does.
+    [[nodiscard]] std::pair<size_t, size_t> FindView(size_t virtual_offset, size_t virtual_end) {
+        std::scoped_lock lock{placeholder_mutex};
+        const auto [it, end] = placeholders.equal_range({virtual_offset, virtual_end});
+        if (it == end) {
+            return {virtual_end, virtual_end};
+        }
+        return {(std::max)(it->lower(), virtual_offset), (std::min)(it->upper(), virtual_end)};
+    }
+
     /// The lock HintCold and TrimZeroPages hold while they take pages out of the working set.
     /// Without fastmem (self is null) nothing warms pages either, and there is none to take.
     [[nodiscard]] static std::shared_lock<std::shared_mutex> ColdLock(Impl* self) {
@@ -1271,7 +1282,33 @@ void HostMemory::HintCold(size_t physical_offset, size_t length,
         NormalizeVirtualOffset(*virtual_offset, length) &&
 #endif
         *virtual_offset + length <= virtual_size) {
-        hint(virtual_base + *virtual_offset);
+        u8* const view = virtual_base + *virtual_offset;
+#ifdef _WIN32
+        if (VirtualUnlock(view, length) || GetLastError() == ERROR_NOT_LOCKED || !impl) {
+            return;
+        }
+        // The host refuses as a whole a range that lies in more than one view or is not mapped
+        // throughout, and its pages would stay in while their backing pages are out: view by
+        // view then. Each look-up takes the lock that guest map calls wait for, for itself only.
+        const size_t end = *virtual_offset + virtual_base_offset + length;
+        for (size_t offset = *virtual_offset + virtual_base_offset; offset < end;) {
+            const auto [view_begin, view_end] = impl->FindView(offset, end);
+            if (view_begin == view_end) {
+                break;
+            }
+            if (!VirtualUnlock(impl->virtual_base + view_begin, view_end - view_begin) &&
+                GetLastError() != ERROR_NOT_LOCKED) {
+                // Mapped anew since the look-up: page by page, as in TrimZeroPages.
+                for (size_t page = AlignDown(view_begin, PageAlignment); page < view_end;
+                     page += PageAlignment) {
+                    VirtualUnlock(impl->virtual_base + page, PageAlignment);
+                }
+            }
+            offset = view_end;
+        }
+#else
+        hint(view);
+#endif
     }
 }
 
@@ -1299,15 +1336,35 @@ std::atomic<u64> g_warmed_pages{};
 #ifdef _WIN32
 /// Puts the pages in the working set through this address without reading them: locking makes
 /// them valid, and unlocking pages that are locked leaves them there, for the host to trim like
-/// any other. False when the host refused (GetLastError says why); nothing stays locked.
+/// any other. False when the host refused (GetLastError says why): nothing stays locked, and no
+/// page is unlocked that is not locked, which would take it out of the working set.
 [[nodiscard]] bool MakeResident(void* address, size_t length) {
     if (VirtualLock(address, length)) {
         return VirtualUnlock(address, length) != 0;
     }
     const DWORD error = GetLastError();
-    // Whatever part of the range the failed call got to. On pages that are not locked this only
-    // takes them out of the working set, where they were not.
-    VirtualUnlock(address, length);
+    // A refused call for one page locked nothing. For more pages the host does not say whether
+    // it locked some before it gave up: the pages it reports as locked are unlocked, one by one.
+    // The others are left alone, since a reader may have brought one in meanwhile.
+    constexpr size_t MaxPages = 16;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, MaxPages> info;
+    const auto begin = reinterpret_cast<uintptr_t>(address);
+    const size_t pages = length / PageAlignment;
+    for (size_t first = 0; pages > 1 && first < pages; first += MaxPages) {
+        const size_t count = (std::min)(MaxPages, pages - first);
+        for (size_t i = 0; i < count; ++i) {
+            info[i].VirtualAddress = reinterpret_cast<PVOID>(begin + (first + i) * PageAlignment);
+        }
+        if (!K32QueryWorkingSetEx(GetCurrentProcess(), info.data(),
+                                  static_cast<DWORD>(count * sizeof(info[0])))) {
+            break;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (info[i].VirtualAttributes.Valid && info[i].VirtualAttributes.Locked) {
+                VirtualUnlock(info[i].VirtualAddress, PageAlignment);
+            }
+        }
+    }
     SetLastError(error);
     return false;
 }
