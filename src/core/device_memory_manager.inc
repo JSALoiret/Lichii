@@ -13,7 +13,9 @@
 #include <mutex>
 #include <new>
 #include <source_location>
+#include <span>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <algorithm>
@@ -378,6 +380,8 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
     std::vector<std::pair<size_t, size_t>> ranges;
     std::vector<std::pair<size_t, size_t>> fresh;
     std::array<VAddr, ChunkPages> addresses;
+    // The backing page each address was chosen for.
+    std::array<size_t, ChunkPages> backing_pages;
     std::mutex mutex;
     std::condition_variable_any wake;
     std::chrono::milliseconds interval = ShortWait;
@@ -438,6 +442,8 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
         bool due = false;
         bool chunk_changed = false;
         u64 chunk_read = 0;
+        // The host ran short of RAM during the pass: the rest is left out.
+        bool low_memory = false;
         const auto close_chunk = [&] {
             if (chunk_in_hand == NoChunk || !due) {
                 return;
@@ -475,11 +481,18 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
                 if (stop.stop_requested()) {
                     return;
                 }
+                if (Common::IsHostLowOnMemory()) {
+                    // Not asked about: its level stays as it is.
+                    low_memory = true;
+                    chunk_in_hand = NoChunk;
+                    break;
+                }
                 const size_t page = (std::max)(first_page, chunk * ChunkPages);
                 const size_t count = (std::min)(end_page, (chunk + 1) * ChunkPages) - page;
                 {
                     // Map and Unmap write these entries under this lock. An entry that is stale
-                    // by the time it is used names memory WarmBacking looks up again itself.
+                    // by the time it is used names memory WarmBacking looks up again itself, and
+                    // leaves alone when it is no longer this backing page.
                     std::scoped_lock lk(mapping_guard);
                     for (size_t i = 0; i < count; ++i) {
                         const u32 physical = tracked_entries[page + i].compressed_physical_ptr;
@@ -489,6 +502,7 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
                             (backing_page / 64 < known.size() &&
                              ((known[backing_page / 64] >> (backing_page % 64)) & 1) != 0);
                         addresses[i] = skip ? VAddr{0} : ExtractCPUBacking(page + i).second;
+                        backing_pages[i] = backing_page;
                     }
                 }
                 for (size_t i = 0; i < count;) {
@@ -501,8 +515,9 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
                            addresses[i + run] == addresses[i + run - 1] + Memory::LICHII_PAGESIZE) {
                         ++run;
                     }
-                    const Common::HostMemory::WarmStats part =
-                        buffer.WarmBacking(addresses[i], run * Memory::LICHII_PAGESIZE, known);
+                    const Common::HostMemory::WarmStats part = buffer.WarmBacking(
+                        addresses[i], run * Memory::LICHII_PAGESIZE, known,
+                        std::span<const size_t>{backing_pages}.subspan(i, run));
                     found.asked += part.asked;
                     found.resident += part.resident;
                     found.touched += part.touched;
@@ -512,6 +527,9 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
                     chunk_read += part.touched;
                     i += run;
                 }
+            }
+            if (low_memory) {
+                break;
             }
         }
         close_chunk();
@@ -525,7 +543,13 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
         ++recent_passes;
         recent_asked += found.asked;
         recent_ms += pass_ms;
-        interval = found.touched >= BusyPages ? ShortWait : (std::min)(interval * 2, LongWait);
+        if (low_memory) {
+            // As at the start of a pass: the host wants pages out of working sets, not in.
+            interval = LongWait;
+            forget = true;
+        } else {
+            interval = found.touched >= BusyPages ? ShortWait : (std::min)(interval * 2, LongWait);
+        }
         // At most every 5 s while pages are read ahead, every 30 s otherwise: the running cost
         // shows in the figures since the last line.
         const bool read_more = total.touched != logged_touched;
@@ -621,18 +645,25 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
         TrackContinuityImpl(address, virtual_address, size, asid);
     }
     if (WarmViewEnabled()) {
-        const auto pages =
-            boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages);
-        impl->warm_pages.add(pages);
-        impl->warm_fresh.add(pages);
-        if (!warm_thread.joinable()) {
-            warm_thread = std::jthread{[this](std::stop_token stop) {
-                try {
-                    WarmMappedMemory(stop);
-                } catch (const std::bad_alloc&) {
-                    LOG_WARNING(HW_Memory, "Out of memory, warm view stopped");
-                }
-            }};
+        // The mapping is complete here. Warming is optional, so nothing it needs may fail the
+        // caller: pages that could not be noted are only not read ahead.
+        try {
+            const auto pages =
+                boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages);
+            impl->warm_pages.add(pages);
+            impl->warm_fresh.add(pages);
+            if (!warm_thread.joinable()) {
+                warm_thread = std::jthread{[this](std::stop_token stop) {
+                    try {
+                        WarmMappedMemory(stop);
+                    } catch (const std::bad_alloc&) {
+                        LOG_WARNING(HW_Memory, "Out of memory, warm view stopped");
+                    }
+                }};
+            }
+        } catch (const std::bad_alloc&) {
+        } catch (const std::system_error&) {
+            // The thread could not be started; the next Map tries again.
         }
     }
 }
@@ -679,8 +710,12 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
     }
     translation_generation.fetch_add(1, std::memory_order_release);
     if (WarmViewEnabled()) {
-        impl->warm_pages.subtract(
-            boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages));
+        try {
+            impl->warm_pages.subtract(
+                boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages));
+        } catch (const std::bad_alloc&) {
+            // Pages left in the list have no backing any more and are skipped.
+        }
     }
 }
 

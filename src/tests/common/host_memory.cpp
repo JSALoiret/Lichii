@@ -69,6 +69,50 @@ TEST_CASE("HostMemory: Simple map", "[common]") {
     REQUIRE(data[0] == 50);
 }
 
+#ifdef _WIN32
+TEST_CASE("HostMemory: WarmBacking leaves a view alone that maps another page than expected",
+          "[common]") {
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    // Views 0x5000 and 0x6000 map backing pages 8 and 9.
+    mem.Map(0x5000, 0x8000, 0x2000, PERMS, HEAP);
+    volatile u8* const data = mem.VirtualBasePointer() + 0x5000;
+    data[0] = 1;
+    data[0x1000] = 2;
+    std::vector<u64> known(BACKING_SIZE / 0x1000 / 64 + 1);
+    const auto is_known = [&](size_t page) { return ((known[page / 64] >> (page % 64)) & 1) != 0; };
+
+    // The caller meant other backing pages: nothing is asked about or read.
+    const size_t stale[2]{0x20, 0x21};
+    auto stats = mem.WarmBacking(0x5000, 0x2000, known, stale);
+    CHECK(stats.other == 2);
+    CHECK(stats.asked == 0);
+    CHECK(stats.touched == 0);
+    CHECK(!is_known(8));
+    CHECK(!is_known(9));
+
+    // Only the second page is still the one the caller meant.
+    const size_t half[2]{0x20, 9};
+    stats = mem.WarmBacking(0x5000, 0x2000, known, half);
+    CHECK(stats.other == 1);
+    CHECK(stats.asked == 1);
+    CHECK(stats.resident + stats.touched == 1);
+    CHECK(!is_known(8));
+    CHECK(is_known(9));
+
+    // Without expected pages, and with the right ones, every page is taken.
+    const size_t right[2]{8, 9};
+    stats = mem.WarmBacking(0x5000, 0x2000, known, right);
+    CHECK(stats.other == 0);
+    CHECK(stats.asked == 2);
+    CHECK(stats.resident + stats.touched == 2);
+    CHECK(is_known(8));
+    stats = mem.WarmBacking(0x5000, 0x2000, known);
+    CHECK(stats.other == 0);
+    CHECK(stats.asked == 2);
+}
+#endif
+
 TEST_CASE("HostMemory: Aligned contiguous map", "[common]") {
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
     REQUIRE(mem.BackingBasePointer() != nullptr);

@@ -1286,7 +1286,9 @@ u64 HostMemory::WarmedPages() noexcept {
 
 HostMemory::WarmStats HostMemory::WarmBacking([[maybe_unused]] size_t virtual_offset,
                                               [[maybe_unused]] size_t length,
-                                              [[maybe_unused]] std::span<u64> known) const {
+                                              [[maybe_unused]] std::span<u64> known,
+                                              [[maybe_unused]] std::span<const size_t> expected)
+    const {
     WarmStats stats{};
 #ifdef _WIN32
     if (length == 0 || backing_base == nullptr || virtual_base == nullptr || !impl ||
@@ -1325,6 +1327,15 @@ HostMemory::WarmStats HostMemory::WarmBacking([[maybe_unused]] size_t virtual_of
                 const size_t backing_offset = run.backing_offset + run_offset;
                 if (backing_offset >= backing_size) {
                     break;
+                }
+                if (!expected.empty()) {
+                    // The caller chose this page for the backing page it had then.
+                    const size_t index = (run.virtual_offset + run_offset - begin) / PageAlignment;
+                    if (index >= expected.size() ||
+                        expected[index] != backing_offset / PageAlignment) {
+                        ++stats.other;
+                        continue;
+                    }
                 }
                 backing_info[count].VirtualAddress =
                     reinterpret_cast<PVOID>(backing_begin + backing_offset);
