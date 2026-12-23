@@ -1454,6 +1454,7 @@ ComputePipelineLookupKey PipelineCache::DispatchLookupKey(
 ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentComputePipeline");
 
+    const u64 schema_gen = VideoCommon::Nx2ComputeWrites::Epoch();
     const ShaderInfo* const shader{ComputeShader()};
     if (!shader) {
         return nullptr;
@@ -1584,13 +1585,13 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
         }
     }
     if (result != nullptr && kepler_compute->IsNativeMode()) {
-        const u64 schema_gen = VideoCommon::Nx2ComputeWrites::Generation();
         const u64 code_addr = kepler_compute->regs.code_loc.Address() + qmd.program_start;
         const u64 as_id = gpu_memory->GetID();
         if (entry->write_schema_generation != schema_gen || entry->write_schema_addr != code_addr ||
             entry->write_schema_as != as_id) {
-            VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
-                                                   entry->null_pointer_slots);
+            VideoCommon::Nx2ComputeWrites::Publish(
+                schema_gen, as_id, code_addr, gpu_memory->GpuToCpuAddress(code_addr).value_or(0),
+                result->ShaderInfo(), entry->null_pointer_slots);
             entry->write_schema_generation = schema_gen;
             entry->write_schema_addr = code_addr;
             entry->write_schema_as = as_id;
@@ -1601,6 +1602,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
 
 ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::UnlentComputePipeline");
+    const u64 schema_gen = VideoCommon::Nx2ComputeWrites::Epoch();
     const ShaderInfo* const shader{KnownComputeShader()};
     if (!shader) {
         return nullptr;
@@ -1631,13 +1633,13 @@ ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
         used_compute_this_session.insert(key.Hash());
     }
     if (result != nullptr && kepler_compute->IsNativeMode()) {
-        const u64 schema_gen = VideoCommon::Nx2ComputeWrites::Generation();
         const u64 code_addr = kepler_compute->regs.code_loc.Address() + qmd.program_start;
         const u64 as_id = gpu_memory->GetID();
         if (entry.write_schema_generation != schema_gen || entry.write_schema_addr != code_addr ||
             entry.write_schema_as != as_id) {
-            VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
-                                                   entry.null_pointer_slots);
+            VideoCommon::Nx2ComputeWrites::Publish(
+                schema_gen, as_id, code_addr, gpu_memory->GpuToCpuAddress(code_addr).value_or(0),
+                result->ShaderInfo(), entry.null_pointer_slots);
             entry.write_schema_generation = schema_gen;
             entry.write_schema_addr = code_addr;
             entry.write_schema_as = as_id;

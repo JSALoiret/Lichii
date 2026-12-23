@@ -814,11 +814,20 @@ void ShaderCache::RemovePendingShaders() {
     if (marked_for_removal.empty()) {
         return;
     }
-    VideoCommon::Nx2ComputeWrites::InvalidateAll();
     // Remove duplicates
     std::ranges::sort(marked_for_removal);
     marked_for_removal.erase(std::unique(marked_for_removal.begin(), marked_for_removal.end()),
                              marked_for_removal.end());
+    VideoCommon::Nx2WriterStats::removals.fetch_add(1, std::memory_order_relaxed);
+    if (VideoCommon::Nx2ComputeWrites::KeepOthers()) {
+        boost::container::small_vector<std::pair<u64, u64>, 16> ranges;
+        for (const Entry* const entry : marked_for_removal) {
+            ranges.emplace_back(entry->addr_start, entry->addr_end);
+        }
+        VideoCommon::Nx2ComputeWrites::Invalidate({ranges.data(), ranges.size()});
+    } else {
+        VideoCommon::Nx2ComputeWrites::InvalidateAll();
+    }
     // Linear growth anyways - maybe consider static_vector instead?
     boost::container::small_vector<ShaderInfo*, 16> removed_shaders;
     std::scoped_lock lock{lookup_mutex};

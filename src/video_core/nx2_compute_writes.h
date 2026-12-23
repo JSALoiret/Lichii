@@ -7,6 +7,8 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
+#include <mutex>
 #include <span>
 #include <utility>
 
@@ -37,6 +39,7 @@ struct Schema {
     u64 address_space{};
     u64 code_addr{};
     u64 generation{};
+    u64 device_addr{}; ///< Where the shader's code is, to forget it with the shader
     bool placeable{};
     Nx2WriterStats::Why why{}; ///< Why it isn't placeable
     u8 count{};
@@ -52,6 +55,8 @@ struct Slot {
 
 struct Table {
     std::atomic<u64> generation{1};
+    std::atomic<u64> epoch{1};      ///< Moves with every removal: pipelines publish again
+    std::mutex write_mutex;         ///< Between Publish and the invalidations, never lookups
     std::array<std::array<Slot, TableWays>, TableSets> sets{};
 };
 
@@ -64,8 +69,46 @@ struct Table {
     return GetTable().generation.load(std::memory_order_acquire);
 }
 
+[[nodiscard]] inline u64 Epoch() noexcept {
+    return GetTable().epoch.load(std::memory_order_acquire);
+}
+
 inline void InvalidateAll() noexcept {
+    std::scoped_lock lock{GetTable().write_mutex};
     GetTable().generation.fetch_add(1, std::memory_order_release);
+    GetTable().epoch.fetch_add(1, std::memory_order_release);
+}
+
+/// LICHII_KEEP_WRITES=1: removing a shader forgets that shader's writes, not every shader's. The
+/// front then keeps placing the launches of the others instead of waiting for all of them.
+[[nodiscard]] inline bool KeepOthers() noexcept {
+    static const bool keep = [] {
+        const char* const value = std::getenv("LICHII_KEEP_WRITES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return keep;
+}
+
+/// Forgets the shaders whose code starts in one of the ranges (device addresses).
+inline void Invalidate(std::span<const std::pair<u64, u64>> ranges) noexcept {
+    Table& table = GetTable();
+    std::scoped_lock lock{table.write_mutex};
+    table.epoch.fetch_add(1, std::memory_order_release);
+    for (auto& set : table.sets) {
+        for (Slot& slot : set) {
+            if (slot.data.generation == 0 ||
+                std::ranges::none_of(ranges, [&](const auto& range) {
+                    return slot.data.device_addr >= range.first &&
+                           slot.data.device_addr < range.second;
+                })) {
+                continue;
+            }
+            const u32 seq = slot.seq.load(std::memory_order_relaxed);
+            slot.seq.store(seq + 1, std::memory_order_release);
+            slot.data = {};
+            slot.seq.store(seq + 2, std::memory_order_release);
+        }
+    }
 }
 
 [[nodiscard]] inline size_t SetIndex(u64 address_space, u64 code_addr) noexcept {
@@ -73,9 +116,17 @@ inline void InvalidateAll() noexcept {
     return static_cast<size_t>((h >> 32) & (TableSets - 1));
 }
 
-inline void Publish(u64 address_space, u64 code_addr, const Shader::Info& info,
+/// epoch: Epoch() before the caller found the pipeline. If a shader went away since, nothing is
+/// published: the caller sees the newer epoch at its next launch and publishes then.
+inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr,
+                    const Shader::Info& info,
                     std::span<const std::pair<u32, u32>> null_pointer_slots) noexcept {
+    std::scoped_lock lock{GetTable().write_mutex};
+    if (Epoch() != epoch) {
+        return;
+    }
     Schema schema{};
+    schema.device_addr = device_addr;
     schema.address_space = address_space;
     schema.code_addr = code_addr;
     schema.generation = Generation();

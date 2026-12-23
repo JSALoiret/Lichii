@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <map>
@@ -67,6 +68,9 @@ struct Entry {
 
 inline std::map<Tag, Entry> entries;
 
+/// Times the shader cache removed shaders (any thread).
+inline std::atomic<u64> removals{};
+
 inline void Note(const Tag& tag) {
     if (Enabled()) {
         ++entries[tag].noted;
@@ -110,7 +114,8 @@ inline void MaybeReport() {
                             static_cast<double>(entry.longest_ns) / 1e6,
                             static_cast<double>(entry.noted) / seconds);
     }
-    LOG_INFO(HW_GPU, "List waits by writer over {:.1f} s:{}", seconds, line);
+    LOG_INFO(HW_GPU, "List waits by writer over {:.1f} s, shaders removed {} times:{}", seconds,
+             removals.exchange(0, std::memory_order_relaxed), line);
 }
 
 } // namespace VideoCommon::Nx2WriterStats
