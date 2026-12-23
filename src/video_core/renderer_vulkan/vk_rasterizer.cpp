@@ -4826,8 +4826,13 @@ void RasterizerVulkan::RecordMeshDraw(u32 groups) {
     }
     const u32 index = Tegra::Nx2ListIndirect::DrawWordIndex(groups);
     const VkDeviceSize args = index * Stride;
-    const VkBufferCopy copy{draw_words[index].offset, args, sizeof(u32)};
-    scheduler.RecordUpload(draw_words[index].buffer, *draw_word_args, std::span{&copy, 1});
+    // In the submission's upload commands, before its render passes: the copy it reads was made in
+    // an earlier submission (Nx2TakeDrawWord).
+    scheduler.RecordUploadBuffer([src = draw_words[index].buffer, dst = *draw_word_args,
+                                  copy = VkBufferCopy{draw_words[index].offset, args,
+                                                      sizeof(u32)}](vk::CommandBuffer cmdbuf) {
+        cmdbuf.CopyBuffer(src, dst, copy);
+    });
     scheduler.Record([this, buffer = *draw_word_args, args](vk::CommandBuffer cmdbuf) {
         if (scheduler.GraphicsPipelineMissing() ||
             VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
