@@ -1253,11 +1253,6 @@ endif()
 
 if (WIN32)
     target_compile_definitions(core PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-
-    if(TARGET iw)
-        target_link_libraries(core PRIVATE iw)
-        message(STATUS "Linking 'core' with iw on Linux.")
-    endif()
 endif()
 
 if (APPLE)

@@ -20,6 +20,8 @@ if(LICHII_TESTS)
     # The bundled Qt has no Test module
     find_package(Qt6 QUIET OPTIONAL_COMPONENTS Test)
     if(TARGET Qt6::Test)
+        add_subdirectory(../tests/qt_big_picture_boot ${CMAKE_BINARY_DIR}/qt_big_picture_boot_tests)
+        add_subdirectory(../tests/qt_big_picture_nav ${CMAKE_BINARY_DIR}/qt_big_picture_nav_tests)
         add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
         add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
         add_subdirectory(../tests/qt_mod_store ${CMAKE_BINARY_DIR}/qt_mod_store_tests)
@@ -205,6 +207,7 @@ add_executable(lichii
     game/game_tree.h game/game_tree.cpp
     game/game_card.h game/game_card.cpp
     game/folder_badge.h game/folder_badge.cpp
+    game/console_badge.h game/console_badge.cpp
     game/search_field.h game/search_field.cpp
 
     hotkeys.cpp
@@ -289,6 +292,13 @@ add_executable(lichii
     deps_dialog.cpp deps_dialog.h
 
     spotlight/theme.cpp spotlight/theme.h
+    spotlight/banner_switch.h
+    spotlight/big_picture.cpp spotlight/big_picture.h
+    spotlight/big_picture_boot.cpp spotlight/big_picture_boot.h
+    spotlight/big_picture_nav.cpp spotlight/big_picture_nav.h
+    spotlight/controller_keyboard.cpp spotlight/controller_keyboard.h
+    spotlight/reduced_motion.cpp spotlight/reduced_motion.h
+    spotlight/file_picker.cpp
     spotlight/hero.cpp spotlight/hero.h
     spotlight/dither.cpp spotlight/dither.h
     spotlight/hero_art.cpp spotlight/hero_art.h
@@ -394,17 +404,14 @@ if (ENABLE_QT_TRANSLATION)
                     -source-language en_US
                     -target-language en_US
                     ${SRCS}
-                    ${UIS}
                     -ts ${LICHII_QT_LANGUAGES}/en.ts
                 DEPENDS
                     ${SRCS}
-                    ${UIS}
                 WORKING_DIRECTORY
                     ${CMAKE_CURRENT_SOURCE_DIR})
         else()
             qt_create_translation(QM_FILES
                 ${SRCS}
-                ${UIS}
                 ${LICHII_QT_LANGUAGES}/en.ts
             OPTIONS
                 -source-language en_US
@@ -420,15 +427,13 @@ if (ENABLE_QT_TRANSLATION)
                     -source-language en_US
                     -target-language en_US
                     ${SRCS}
-                    ${UIS}
                     -ts ${GENERATED_PLURALS_FILE}
                 DEPENDS
                     ${SRCS}
-                    ${UIS}
                 WORKING_DIRECTORY
                     ${CMAKE_CURRENT_SOURCE_DIR})
         else()
-            qt_create_translation(QM_FILES ${SRCS} ${UIS} ${GENERATED_PLURALS_FILE} OPTIONS -pluralonly -source-language en_US -target-language en_US)
+            qt_create_translation(QM_FILES ${SRCS} ${GENERATED_PLURALS_FILE} OPTIONS -pluralonly -source-language en_US -target-language en_US)
         endif()
 
         add_custom_target(translation ALL DEPENDS ${LICHII_QT_LANGUAGES}/en.ts ${GENERATED_PLURALS_FILE})

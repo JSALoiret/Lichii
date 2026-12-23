@@ -17,6 +17,7 @@ add_executable(tests
     video_core/vk_shader_pool_reuse.cpp
     video_core/buffer_cache_ports.cpp
     video_core/astc_decompress.cpp
+    video_core/bcn_compress.cpp
     video_core/unswizzle_workers.cpp
     video_core/block_linear_swizzle.cpp
     video_core/download_landing_sources.cpp
@@ -246,6 +247,7 @@ add_executable(tests
     video_core/nx2_fast_draw_landing.cpp
     hid_core/emulated_controller_config.cpp
     hid_core/emulated_controller_devices.cpp
+    hid_core/emulated_controller_overlay.cpp
     hid_core/joycon2_pair.cpp
     hid_core/jcms.cpp
     hid_core/nmouse.cpp
@@ -422,6 +424,7 @@ add_executable(tests
     video_core/vertex_input_cache.cpp
     video_core/detached_graphics_environment.cpp
     video_core/graphics_pipeline_library_policy.cpp
+    video_core/push_descriptor_policy.cpp
     video_core/shader_invalidation.cpp
     video_core/descriptor_table.cpp
     video_core/descriptor_payload_growth.cpp
@@ -488,14 +491,19 @@ target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Ca
 add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
 if (TARGET dynarmic::dynarmic)
+    target_sources(tests PRIVATE core/jit_rsqrt_estimate.cpp)
     target_sources(tests PRIVATE core/jit_block_links.cpp core/jit_codegen_options.cpp
+        core/jit_recip_estimate.cpp
         core/jit_fp_to_fixed.cpp
         core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_vector_round_int16.cpp
         core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
+    target_sources(tests PRIVATE core/jit_fp_branch.cpp)
 
     # The shared code cache is x64 only.
     if (ARCHITECTURE_x86_64)
+        target_sources(tests PRIVATE core/jit_vector_min_max.cpp)
+
         set(a64_cache_tests
             core/jit_shared_cache.cpp
             core/static_bench.cpp
@@ -711,6 +719,7 @@ endif()
 # shader_translation_tests.
 add_executable(shader_translation_tests
     video_core/constant_buffer_binding_bound.cpp
+    video_core/maxwell_half_rounding.cpp
     video_core/sparse_gather_operands.cpp
     video_core/texture_gradient_1d.cpp
     video_core/texture_bound_buffer_bank.cpp

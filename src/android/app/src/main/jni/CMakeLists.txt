@@ -32,6 +32,4 @@ if (ENABLE_UPDATE_CHECKER)
     target_compile_definitions(lichii-android PUBLIC ENABLE_UPDATE_CHECKER)
 endif()
 
-set(CPACK_PACKAGE_EXECUTABLES ${CPACK_PACKAGE_EXECUTABLES} lichii-android)
-
 target_link_options(lichii-android PRIVATE "-Wl,-Bsymbolic")

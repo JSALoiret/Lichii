@@ -246,15 +246,11 @@ int main(int argc, char* argv[]) {
 #endif
 
     bool has_broken_vulkan = false;
-    bool is_child = false;
-    if (CheckEnvVars(&is_child)) {
+    if (CheckEnvVars()) {
         return 0;
     }
 
-    if (StartupChecks(argv[0], &has_broken_vulkan,
-                      Settings::values.perform_vulkan_check.GetValue())) {
-        return 0;
-    }
+    StartupChecks(argv[0], &has_broken_vulkan, Settings::values.perform_vulkan_check.GetValue());
 
 #ifdef LICHII_CRASH_DUMPS
     Breakpad::InstallCrashHandler();

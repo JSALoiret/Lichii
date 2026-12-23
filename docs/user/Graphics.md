@@ -109,7 +109,7 @@ While stock shaders offer a basic subset of options for most users, programs suc
 1. [Download ReShade](https://reshade.me/#download) with add-on support.
  - [ReShade Setup 6.6.2 (Windows 64-bit) with add-on support](https://reshade.me/downloads/ReShade_Setup_6.6.2_Addon.exe)
  - SHA512 checksum: `1f09a73afa160480c13ffdd73cc04b1dc82943dddea58ad3bb9375f26b48c2787d0a85197e46b6fce32a4fd3472465520a3355ed3436241e17fba7ebaff7ffec`.
-2. Open ReShade and hit browse, then the folder where `eden.exe` is at, hit open, then hit next.
+2. Open ReShade and hit browse, then the folder where `lichii.exe` is at, hit open, then hit next.
 3. Select Vulkan as the rendering API, hit next.
 4. In "Select effects to install" screen: hit next don't change anything.
 5. In "Select add on" screen: click the box for `Shader Toggler by Otis` ([GitHub](https://github.com/FransBouma/ShaderToggler)) and hit next.
@@ -145,14 +145,14 @@ HaikuOS bundles a Mesa library that doesn't support full core OpenGL 4.6 (requir
 
 ### Fixes for Windows 10 and above having "Device loss"
 
-Run the following batch script *inside* the Eden folder:
+Run the following batch script *inside* the Lichii folder:
 ```bat
 @echo off
 pushd "%~dp0"
 if exist "%temp%\FixFullScreen.reg" (
   del %temp%\FixFullScreen.reg
 )
-set str_path="%cd:\=\\%\\eden.exe"
+set str_path="%cd:\=\\%\\lichii.exe"
 echo Windows Registry Editor Version 5.00 >> %temp%\FixFullScreen.reg
 echo. >> %temp%\FixFullScreen.reg
 echo [HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers] >> %temp%\FixFullScreen.reg
