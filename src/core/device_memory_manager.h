@@ -263,9 +263,10 @@ private:
 
     void InnerGatherDeviceAddresses(Common::ScratchBuffer<u32>& buffer, PAddr address);
 
-    /// Windows: reads the mapped device memory the guest has resident through the backing, ahead
-    /// of the GPU threads' first read of it (Common::HostMemory::WarmBacking). Not while the host
-    /// is short of RAM. EDEN_NX2_WARM_VIEW=0 turns it off.
+    /// Windows: brings the mapped device memory the guest has resident into the working set
+    /// through the backing too, ahead of the GPU threads' first read of it and without reading
+    /// it (Common::HostMemory::WarmBacking). Not while the host is short of RAM.
+    /// EDEN_NX2_WARM_VIEW=0 turns it off.
     void WarmMappedMemory(std::stop_token stop);
 
     std::unique_ptr<DeviceMemoryManagerAllocator<Traits>> impl;

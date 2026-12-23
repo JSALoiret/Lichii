@@ -352,8 +352,8 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
     using Clock = std::chrono::steady_clock;
     Common::SetCurrentThreadName("DeviceMemory:WarmView");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
-    // A pass comes every quarter second while passes find BusyPages or more to read (an area is
-    // loading), backing off to one every two seconds: textures are written when an area loads
+    // A pass comes every quarter second while passes find BusyPages or more to bring in (an area
+    // is loading), backing off to one every two seconds: textures are written when an area loads
     // and first read when they come into view, usually seconds later.
     constexpr std::chrono::milliseconds ShortWait = 250ms;
     constexpr std::chrono::milliseconds LongWait = 2000ms;
@@ -361,7 +361,7 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
     // Asking costs about as much for a page the guest never touched as for one it did, and most
     // mapped memory that is not resident yet stays that way. So each chunk of device pages has
     // a level: it is asked about once in 2^level passes, chunks taking turns. A chunk that had
-    // nothing to read goes up a level, to BusyLevel while passes come at the short wait and to
+    // nothing to bring in goes up a level, to BusyLevel while passes come at the short wait and to
     // QuietLevel once they come at the long one. A chunk that had something, or was mapped
     // since the last pass, is asked about every pass again, and from WakePages on so are the
     // WakeChunks chunks on each side of it: what is loaded together mostly lies together.
@@ -443,7 +443,7 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
         u8 level_in_hand = 0;
         bool due = false;
         bool chunk_changed = false;
-        u64 chunk_read = 0;
+        u64 chunk_warmed = 0;
         // The host ran short of RAM during the pass: the rest is left out.
         bool low_memory = false;
         const auto close_chunk = [&] {
@@ -456,7 +456,7 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
                 return;
             }
             levels[chunk_in_hand] = 0;
-            if (chunk_read >= WakePages) {
+            if (chunk_warmed >= WakePages) {
                 const size_t wake_begin = chunk_in_hand - (std::min)(chunk_in_hand, WakeChunks);
                 const size_t wake_end =
                     (std::min)(chunk_in_hand + WakeChunks + 1, levels.size());
@@ -473,7 +473,7 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
                     level_in_hand = (std::min)(levels[chunk], top_level);
                     due = ((size_t{pass} + chunk) & ((size_t{1} << level_in_hand) - 1)) == 0;
                     chunk_changed = false;
-                    chunk_read = 0;
+                    chunk_warmed = 0;
                     ++chunks;
                     chunks_asked += due ? u64{1} : u64{0};
                 }
@@ -524,9 +524,10 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
                     found.resident += part.resident;
                     found.touched += part.touched;
                     found.raced += part.raced;
+                    found.refused += part.refused;
                     // Pages left for later because of a remap are asked about in the next pass.
                     chunk_changed = chunk_changed || part.touched != 0 || part.raced != 0;
-                    chunk_read += part.touched;
+                    chunk_warmed += part.touched;
                     i += run;
                 }
             }
@@ -541,6 +542,7 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
         total.resident += found.resident;
         total.touched += found.touched;
         total.raced += found.raced;
+        total.refused += found.refused;
         total_ms += pass_ms;
         ++recent_passes;
         recent_asked += found.asked;
@@ -552,20 +554,20 @@ void DeviceMemoryManager<Traits>::WarmMappedMemory([[maybe_unused]] std::stop_to
         } else {
             interval = found.touched >= BusyPages ? ShortWait : (std::min)(interval * 2, LongWait);
         }
-        // At most every 5 s while pages are read ahead, every 30 s otherwise: the running cost
+        // At most every 5 s while pages are brought in, every 30 s otherwise: the running cost
         // shows in the figures since the last line.
-        const bool read_more = total.touched != logged_touched;
-        if (recent_asked != 0 && now - logged_at >= (read_more ? 5s : 30s)) {
+        const bool warmed_more = total.touched != logged_touched;
+        if (recent_asked != 0 && now - logged_at >= (warmed_more ? 5s : 30s)) {
             logged_touched = total.touched;
             logged_at = now;
             LOG_INFO(HW_Memory,
                      "Warm view: {} passes, {} pages asked about, {} already resident through the "
-                     "backing, {} read ahead, {} left for a later pass, {:.1f} ms in all; since "
-                     "the last line {} passes, {} asked about, {:.1f} ms; last pass {} of {} "
-                     "chunks, {:.1f} ms, next wait {} ms",
+                     "backing, {} brought in ahead, {} left for a later pass, {:.1f} ms in all; "
+                     "since the last line {} passes, {} asked about, {:.1f} ms; last pass {} of {} "
+                     "chunks, {:.1f} ms, next wait {} ms; {} refused by the host",
                      pass, total.asked, total.resident, total.touched, total.raced, total_ms,
                      recent_passes, recent_asked, recent_ms, chunks_asked, chunks, pass_ms,
-                     interval.count());
+                     interval.count(), total.refused);
             recent_passes = 0;
             recent_asked = 0;
             recent_ms = 0.0;
@@ -648,7 +650,7 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     }
     if (WarmViewEnabled() && !impl->warm_stopped.load(std::memory_order_relaxed)) {
         // The mapping is complete here. Warming is optional, so nothing it needs may fail the
-        // caller: pages that could not be noted are only not read ahead.
+        // caller: pages that could not be noted are only not brought in ahead.
         try {
             const auto pages =
                 boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages);

@@ -327,11 +327,32 @@ public:
         return RangeGenerationLocked(virtual_offset, length);
     }
 
+    /// The lock HintCold and TrimZeroPages hold while they take pages out of the working set.
+    /// Without fastmem (self is null) nothing warms pages either, and there is none to take.
+    [[nodiscard]] static std::shared_lock<std::shared_mutex> ColdLock(Impl* self) {
+        if (self == nullptr) {
+            return {};
+        }
+        return std::shared_lock{self->working_set_mutex};
+    }
+
     const size_t backing_size; ///< Size of the backing memory in bytes
     const size_t virtual_size; ///< Size of the virtual address placeholder in bytes
 
     u8* backing_base{};
     u8* virtual_base{};
+
+    /// Shared: taking pages out of the working set on a hint (ColdLock). Exclusive: WarmBacking,
+    /// from its look at a batch's view pages until their backing pages are in. Taken before
+    /// placeholder_mutex and never while that one is held; Map, Unmap and Protect never take it.
+    std::shared_mutex working_set_mutex;
+
+    /// A process may hold no more pages locked at a time than its minimum working set (50 unless
+    /// raised) less an overhead.
+    static constexpr size_t MaxWarmLockPages = 16;
+    /// The adjacent pages WarmBacking locks in one call. Halved each time the host refuses a run
+    /// and kept for the calls that follow. With working_set_mutex held exclusively.
+    size_t warm_lock_pages{MaxWarmLockPages};
 
 private:
     /// Release all resources in the object
@@ -1228,6 +1249,10 @@ void HostMemory::HintCold(size_t physical_offset, size_t length,
     if (length == 0 || backing_base == nullptr) {
         return;
     }
+#ifdef _WIN32
+    // Not while WarmBacking works on a batch: it would bring back in what this takes out.
+    const auto working_set_lock = Impl::ColdLock(impl.get());
+#endif
     const auto hint = [length](u8* address) {
 #ifdef _WIN32
         // Unlocking pages that are not locked takes them out of the working set.
@@ -1270,6 +1295,23 @@ std::atomic<u64> g_warmed_pages{};
     }
     return true;
 }
+
+#ifdef _WIN32
+/// Puts the pages in the working set through this address without reading them: locking makes
+/// them valid, and unlocking pages that are locked leaves them there, for the host to trim like
+/// any other. False when the host refused (GetLastError says why); nothing stays locked.
+[[nodiscard]] bool MakeResident(void* address, size_t length) {
+    if (VirtualLock(address, length)) {
+        return VirtualUnlock(address, length) != 0;
+    }
+    const DWORD error = GetLastError();
+    // Whatever part of the range the failed call got to. On pages that are not locked this only
+    // takes them out of the working set, where they were not.
+    VirtualUnlock(address, length);
+    SetLastError(error);
+    return false;
+}
+#endif
 } // namespace
 
 u64 HostMemory::ZeroFilledBytes() noexcept {
@@ -1295,12 +1337,14 @@ HostMemory::WarmStats HostMemory::WarmBacking([[maybe_unused]] size_t virtual_of
         virtual_offset > virtual_size || length > virtual_size - virtual_offset) {
         return stats;
     }
-    // Asking whether a page is resident never faults, and the only read is through the backing,
-    // which stays mapped for as long as this object lives: a guest thread can unmap, remap or
-    // protect the views meanwhile. The pages a batch found to read are left for later when one
-    // mapped or unmapped memory of the batch between the look-up of its views and the answer for
-    // them: only then can a view page have been resident for other memory than the look-up
-    // named, memory that may never have been touched.
+    // Asking whether a page is resident never faults, and no guest memory is read: the guest and
+    // the device memory manager write it with no lock this thread could take, so a backing page
+    // is brought in by locking and unlocking it (MakeResident). The backing stays mapped for as
+    // long as this object lives: a guest thread can unmap, remap or protect the views meanwhile.
+    // The pages a batch found to bring in are left for later when one mapped or unmapped memory
+    // of the batch between the look-up of its views and the answer for them: only then can a
+    // view page have been resident for other memory than the look-up named, memory that may
+    // never have been touched.
     constexpr size_t BatchPages = 256;
     const auto view_begin = reinterpret_cast<uintptr_t>(impl->virtual_base);
     const auto backing_begin = reinterpret_cast<uintptr_t>(backing_base);
@@ -1364,8 +1408,15 @@ HostMemory::WarmStats HostMemory::WarmBacking([[maybe_unused]] size_t virtual_of
             pages[absent] = pages[i];
             ++absent;
         }
-        if (absent == 0 ||
-            !K32QueryWorkingSetEx(process, view_info.data(),
+        if (absent == 0) {
+            continue;
+        }
+        // From the look at the view pages to the end of the batch, no cold hint takes pages out
+        // of the working set (HintCold, TrimZeroPages): a view page found resident here is still
+        // meant to be when its backing page is brought in, and no page is unlocked by a hint
+        // between its lock and its unlock.
+        const std::unique_lock working_set_lock{impl->working_set_mutex};
+        if (!K32QueryWorkingSetEx(process, view_info.data(),
                                   static_cast<DWORD>(absent * sizeof(view_info[0])))) {
             continue;
         }
@@ -1383,11 +1434,45 @@ HostMemory::WarmStats HostMemory::WarmBacking([[maybe_unused]] size_t virtual_of
             stats.raced += wanted;
             continue;
         }
-        for (size_t i = 0; i < wanted; ++i) {
-            static_cast<void>(*reinterpret_cast<const volatile u8*>(backing_begin +
-                                                                   pages[i] * PageAlignment));
-            set_known(pages[i]);
-            ++stats.touched;
+        for (size_t i = 0; i < wanted;) {
+            // Adjacent pages in one call.
+            size_t run = 1;
+            while (run < impl->warm_lock_pages && i + run < wanted &&
+                   pages[i + run] == pages[i + run - 1] + 1) {
+                ++run;
+            }
+            if (MakeResident(reinterpret_cast<void*>(backing_begin + pages[i] * PageAlignment),
+                             run * PageAlignment)) {
+                for (size_t j = 0; j < run; ++j) {
+                    set_known(pages[i + j]);
+                }
+                stats.touched += run;
+                i += run;
+                continue;
+            }
+            const DWORD error = GetLastError();
+            if (run > 1) {
+                static std::atomic_flag run_logged;
+                if (!run_logged.test_and_set(std::memory_order_relaxed)) {
+                    LOG_WARNING(HW_Memory,
+                                "Warm view: the host refused to lock {} pages at once, error "
+                                "{}. Fewer at a time from now on",
+                                run, error);
+                }
+                // The same pages again, half as many at a time.
+                impl->warm_lock_pages = run / 2;
+                continue;
+            }
+            static std::atomic_flag page_logged;
+            if (!page_logged.test_and_set(std::memory_order_relaxed)) {
+                LOG_WARNING(HW_Memory,
+                            "Warm view: the host refused to lock a single page, error {}. Pages "
+                            "it refuses are left to their first reader",
+                            error);
+            }
+            // The rest of the batch would be refused as well; a later call tries again.
+            stats.refused += wanted - i;
+            break;
         }
     }
     g_warmed_pages.fetch_add(stats.touched, std::memory_order_relaxed);
@@ -1429,7 +1514,8 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages(std::stop_token stop) const 
     // Pages are only ever read through the backing, which stays mapped and writable: a view page
     // can be unmapped or protected by a guest thread meanwhile. Trimming keeps the contents, so a
     // write that lands after the check costs a soft fault and nothing else.
-    std::vector<uintptr_t> trim;
+    std::vector<uintptr_t> trim;      // Backing pages
+    std::vector<uintptr_t> trim_view; // View pages
     size_t zero_bytes = 0;
     for (const uintptr_t page : backing_pages) {
         if (stop.stop_requested()) {
@@ -1468,7 +1554,7 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages(std::stop_token stop) const 
                 const uintptr_t page = view_begin + run.virtual_offset + offset;
                 const uintptr_t backing_page = backing_begin + run.backing_offset + offset;
                 if (IsZeroPage(reinterpret_cast<const u8*>(backing_page))) {
-                    trim.push_back(page);
+                    trim_view.push_back(page);
                     zero_bytes += PageAlignment;
                 }
                 // Reading it put the backing page in the working set: take it out again.
@@ -1479,8 +1565,6 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages(std::stop_token stop) const 
             }
         }
     }
-    std::sort(trim.begin(), trim.end());
-    trim.erase(std::unique(trim.begin(), trim.end()), trim.end());
     // A run can span two views, which VirtualUnlock refuses as a whole: then page by page.
     const auto unlock = [](uintptr_t begin, uintptr_t end) {
         if (VirtualUnlock(reinterpret_cast<void*>(begin), end - begin) ||
@@ -1492,18 +1576,31 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages(std::stop_token stop) const 
         }
     };
     constexpr size_t MaxUnlockPages = (size_t{1} << 20) / PageAlignment;
-    for (size_t i = 0; i < trim.size();) {
-        if (stop.stop_requested()) {
-            break;
+    const auto unlock_all = [&](std::vector<uintptr_t>& list) {
+        std::sort(list.begin(), list.end());
+        list.erase(std::unique(list.begin(), list.end()), list.end());
+        for (size_t i = 0; i < list.size();) {
+            if (stop.stop_requested()) {
+                break;
+            }
+            size_t j = i + 1;
+            while (j < list.size() && j - i < MaxUnlockPages &&
+                   list[j] == list[j - 1] + PageAlignment) {
+                ++j;
+            }
+            {
+                // Not while WarmBacking works on a batch, as in HintCold.
+                const auto working_set_lock = Impl::ColdLock(impl.get());
+                unlock(list[i], list[j - 1] + PageAlignment);
+            }
+            i = j;
         }
-        size_t j = i + 1;
-        while (j < trim.size() && j - i < MaxUnlockPages &&
-               trim[j] == trim[j - 1] + PageAlignment) {
-            ++j;
-        }
-        unlock(trim[i], trim[j - 1] + PageAlignment);
-        i = j;
-    }
+    };
+    // The views first. WarmBacking can run between two of these calls, and it brings a backing
+    // page in whose view page is resident: taken out before its view page, a page holding only
+    // zeros could come back in through the backing.
+    unlock_all(trim_view);
+    unlock_all(trim);
     return {(backing_pages.size() + view_pages.size()) * PageAlignment, zero_bytes};
 #else
     return {0, 0};

@@ -77,23 +77,28 @@ public:
     struct WarmStats {
         u64 asked{};    ///< Pages looked up in the working set
         u64 resident{}; ///< Already resident through the backing
-        u64 touched{};  ///< Resident through their view only: read through the backing
-        u64 raced{};    ///< Found to read but left alone: their memory was mapped or unmapped
-                        ///< during the look-up
+        u64 touched{};  ///< Resident through their view only: brought in through the backing
+        u64 raced{};    ///< Found to bring in but left alone: their memory was mapped or
+                        ///< unmapped during the look-up
         u64 other{};    ///< Not looked up: their view maps another backing page than expected
+        u64 refused{};  ///< Found to bring in but left alone: the host would not lock them
     };
     /// Windows: the first read of a page through the backing takes a page fault even when the
     /// guest has the page resident through its view. For the views at [virtual_offset,
-    /// virtual_offset + length), reads one byte of each backing page whose view page is resident,
-    /// so that a later reader does not fault on it. Pages that are resident through neither are
-    /// left alone: reading those would give untouched memory RAM. known gets a bit set per backing
-    /// page found or made resident, for a caller that skips those next time. expected, unless
-    /// empty, names the backing page the caller means for each page of the range, in order: a
-    /// page whose view maps another one by now is left alone.
+    /// virtual_offset + length), brings each backing page whose view page is resident into the
+    /// working set, so that a later reader does not fault on it. No guest memory is read for
+    /// that: the pages are locked and unlocked again at once. Pages that are resident through
+    /// neither are left alone: bringing those in would give untouched memory RAM. That goes for
+    /// a page HintCold or TrimZeroPages took out through both, until the guest uses it again:
+    /// neither of the two runs between this function's look at a view page and its work on the
+    /// backing page. known gets a bit set per backing page found or made resident, for a caller
+    /// that skips those next time. expected, unless empty, names the backing page the caller
+    /// means for each page of the range, in order: a page whose view maps another one by now is
+    /// left alone.
     WarmStats WarmBacking(size_t virtual_offset, size_t length, std::span<u64> known,
                           std::span<const size_t> expected = {}) const;
 
-    /// Pages WarmBacking has read since start: one page fault each, taken by its caller's thread.
+    /// Pages WarmBacking has brought in since start, at its caller's cost.
     static u64 WarmedPages() noexcept;
 
     /// Bytes ClearBackingRegion has filled with zeros (memset) since start.

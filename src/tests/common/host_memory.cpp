@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -110,6 +112,214 @@ TEST_CASE("HostMemory: WarmBacking leaves a view alone that maps another page th
     stats = mem.WarmBacking(0x5000, 0x2000, known);
     CHECK(stats.other == 0);
     CHECK(stats.asked == 2);
+}
+
+// Whether the page is in the working set through this address.
+static bool IsResident(const void* address) {
+    PSAPI_WORKING_SET_EX_INFORMATION info{};
+    info.VirtualAddress = const_cast<void*>(address);
+    REQUIRE(QueryWorkingSetEx(GetCurrentProcess(), &info, sizeof(info)));
+    return info.VirtualAttributes.Valid != 0;
+}
+
+TEST_CASE("HostMemory: WarmBacking brings pages in and leaves none locked", "[common]") {
+    constexpr size_t Page = 0x1000;
+    constexpr size_t Pages = 40; // More than WarmBacking locks in one call
+    constexpr size_t ViewOffset = 0x40000;
+    constexpr size_t BackingOffset = 0x600000;
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    mem.Map(ViewOffset, BackingOffset, Pages * Page, PERMS, HEAP);
+    u8* const view = mem.VirtualBasePointer() + ViewOffset;
+    u8* const backing = mem.BackingBasePointer() + BackingOffset;
+    for (size_t page = 0; page < Pages; ++page) {
+        view[page * Page] = static_cast<u8>(page + 1);
+    }
+    for (size_t page = 0; page < Pages; ++page) {
+        REQUIRE(!IsResident(backing + page * Page));
+    }
+    std::vector<u64> known(BACKING_SIZE / Page / 64 + 1);
+
+    auto stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+    CHECK(stats.asked == Pages);
+    CHECK(stats.resident == 0);
+    CHECK(stats.touched == Pages);
+    CHECK(stats.raced == 0);
+    CHECK(stats.refused == 0);
+    for (size_t page = 0; page < Pages; ++page) {
+        CHECK(IsResident(backing + page * Page));
+    }
+    // Unlocking a page that is not locked fails and takes it out of the working set; one left
+    // locked would unlock and stay.
+    for (size_t page = 0; page < Pages; ++page) {
+        SetLastError(ERROR_SUCCESS);
+        const bool unlocked = VirtualUnlock(backing + page * Page, Page) != 0;
+        const DWORD error = GetLastError();
+        CHECK(!unlocked);
+        CHECK(error == ERROR_NOT_LOCKED);
+        CHECK(!IsResident(backing + page * Page));
+    }
+
+    // Two pages in the middle are no longer the ones the caller meant: the pages around them
+    // come in, in runs that end and begin at them, and they stay out.
+    std::vector<size_t> expected(Pages);
+    for (size_t page = 0; page < Pages; ++page) {
+        expected[page] = BackingOffset / Page + page;
+    }
+    expected[20] = 0;
+    expected[21] = 0;
+    stats = mem.WarmBacking(ViewOffset, Pages * Page, known, expected);
+    CHECK(stats.other == 2);
+    CHECK(stats.asked == Pages - 2);
+    CHECK(stats.touched == Pages - 2);
+    CHECK(stats.refused == 0);
+    for (size_t page = 0; page < Pages; ++page) {
+        CHECK(IsResident(backing + page * Page) == (page != 20 && page != 21));
+    }
+    for (size_t page = 0; page < Pages; ++page) {
+        const u8 value = backing[page * Page];
+        CHECK(value == static_cast<u8>(page + 1));
+    }
+}
+
+TEST_CASE("HostMemory: WarmBacking leaves out what a cold hint took out", "[common]") {
+    constexpr size_t Page = 0x1000;
+    constexpr size_t Pages = 8;
+    constexpr size_t ViewOffset = 0x200000;
+    constexpr size_t BackingOffset = 0x700000;
+    constexpr size_t OtherViewOffset = 0x210000;
+    constexpr size_t OtherBackingOffset = 0x800000;
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    mem.Map(ViewOffset, BackingOffset, Pages * Page, PERMS, HEAP);
+    volatile u8* const view = mem.VirtualBasePointer() + ViewOffset;
+    const u8* const backing = mem.BackingBasePointer() + BackingOffset;
+    std::vector<u64> known(BACKING_SIZE / Page / 64 + 1);
+    const auto use_pages = [view] {
+        for (size_t page = 0; page < Pages; ++page) {
+            view[page * Page] = static_cast<u8>(page + 1);
+        }
+    };
+
+    use_pages();
+    mem.HintCold(BackingOffset, Pages * Page, ViewOffset);
+    for (size_t page = 0; page < Pages; ++page) {
+        REQUIRE(!IsResident(mem.VirtualBasePointer() + ViewOffset + page * Page));
+    }
+    auto stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+    CHECK(stats.asked == Pages);
+    CHECK(stats.resident == 0);
+    CHECK(stats.touched == 0);
+    for (size_t page = 0; page < Pages; ++page) {
+        CHECK(!IsResident(backing + page * Page));
+    }
+    // The guest uses one page again.
+    view[Page] = 2;
+    stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+    CHECK(stats.touched >= 1);
+    CHECK(IsResident(backing + Page));
+
+    // Cold hints, guest writes and map calls for a neighbouring view, all while pages are
+    // warmed: no call waits for another for ever, and no page is refused. The other threads stay
+    // at most two rounds ahead of the warming passes: left to run freely they take their locks
+    // again before a waiting pass gets them, and a pass then takes tens of milliseconds.
+    u64 refused = 0;
+    {
+        std::atomic<bool> done{false};
+        std::atomic<int> passed{0};
+        const auto pace = [&](int& rounds) {
+            ++rounds;
+            while (!done.load(std::memory_order_relaxed) &&
+                   rounds - passed.load(std::memory_order_relaxed) > 2) {
+                std::this_thread::yield();
+            }
+        };
+        std::jthread guest([&] {
+            for (int rounds = 0; !done.load(std::memory_order_relaxed); pace(rounds)) {
+                use_pages();
+            }
+        });
+        std::jthread cold([&] {
+            for (int rounds = 0; !done.load(std::memory_order_relaxed); pace(rounds)) {
+                mem.HintCold(BackingOffset, Pages * Page, ViewOffset);
+            }
+        });
+        std::jthread mapper([&] {
+            for (int rounds = 0; !done.load(std::memory_order_relaxed); pace(rounds)) {
+                mem.Map(OtherViewOffset, OtherBackingOffset, Pages * Page, PERMS, HEAP);
+                mem.Protect(OtherViewOffset, 2 * Page, Common::MemoryPermission::Read);
+                mem.Unmap(OtherViewOffset + 2 * Page, 2 * Page, HEAP);
+                mem.Unmap(OtherViewOffset, Pages * Page, HEAP);
+            }
+        });
+        for (int pass = 0; pass < 400; ++pass) {
+            const auto part = mem.WarmBacking(
+                ViewOffset, OtherViewOffset + Pages * Page - ViewOffset, known);
+            refused += part.refused;
+            passed.store(pass + 1, std::memory_order_relaxed);
+        }
+        done = true;
+    }
+    CHECK(refused == 0);
+
+    use_pages();
+    mem.HintCold(BackingOffset, Pages * Page, ViewOffset);
+    stats = mem.WarmBacking(ViewOffset, Pages * Page, known);
+    CHECK(stats.touched == 0);
+    for (size_t page = 0; page < Pages; ++page) {
+        CHECK(!IsResident(backing + page * Page));
+    }
+    for (size_t page = 0; page < Pages; ++page) {
+        const u8 value = view[page * Page];
+        CHECK(value == static_cast<u8>(page + 1));
+    }
+}
+
+// What WarmBacking takes to bring a page in, in chunks of 256 pages as its caller asks: first
+// pages next to each other, then pages on their own. tests "[.warm_backing_benchmark]" runs it.
+TEST_CASE("HostMemory: WarmBacking cost per page", "[.warm_backing_benchmark]") {
+    constexpr size_t Page = 0x1000;
+    constexpr size_t Pages = 16384;
+    constexpr size_t ChunkPages = 256;
+    constexpr size_t ViewOffset = 0x100000000;
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    // View page n maps backing page n.
+    mem.Map(ViewOffset, 0, Pages * Page, PERMS, HEAP);
+    u8* const view = mem.VirtualBasePointer() + ViewOffset;
+    for (size_t page = 0; page < Pages; ++page) {
+        view[page * Page] = 1;
+    }
+    std::vector<u64> known(BACKING_SIZE / Page / 64 + 1);
+    std::vector<size_t> expected(Pages);
+    for (size_t page = 0; page < Pages; ++page) {
+        expected[page] = page;
+    }
+    const auto measure = [&](const char* name) {
+        u64 brought_in = 0;
+        const auto start = std::chrono::steady_clock::now();
+        for (size_t page = 0; page < Pages; page += ChunkPages) {
+            brought_in += mem.WarmBacking(ViewOffset + page * Page, ChunkPages * Page, known,
+                                          std::span<const size_t>{expected}.subspan(page,
+                                                                                    ChunkPages))
+                              .touched;
+        }
+        const double us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start)
+                .count();
+        std::printf("%s: %llu pages brought in, %.3f us a page\n", name,
+                    static_cast<unsigned long long>(brought_in),
+                    brought_in != 0 ? us / static_cast<double>(brought_in) : 0.0);
+        return brought_in;
+    };
+    CHECK(measure("pages next to each other") == Pages);
+
+    // Out again through the backing only, and every second page is not the one meant.
+    mem.HintCold(0, Pages * Page, std::nullopt);
+    for (size_t page = 1; page < Pages; page += 2) {
+        expected[page] = Pages;
+    }
+    CHECK(measure("pages on their own") == Pages / 2);
 }
 #endif
 

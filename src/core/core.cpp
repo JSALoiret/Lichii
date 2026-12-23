@@ -923,7 +923,7 @@ struct System::Impl {
     std::optional<Service::KernelHelpers::ServiceContext> general_channel_context;
     std::optional<Service::Event> general_channel_event;
     std::optional<Core::PerfStats> perf_stats;
-    // Before host1x_core, so destroyed after it: its memory manager's warm thread reads the
+    // Before host1x_core, so destroyed after it: its memory manager's warm thread uses the
     // device memory until it joins.
     std::optional<Core::DeviceMemory> device_memory;
     std::optional<Tegra::Host1x::Host1x> host1x_core;
