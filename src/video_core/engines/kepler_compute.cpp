@@ -2755,11 +2755,21 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         if ((high & 0x1ff00) != 0) {
             return unplaced(Why::NullPointer);
         }
+        // Past the bound size: PipelineCache::StaleNullPointerSlot keeps the translation, too
+        if (ns.cbuf_offset + sizeof(u64) > ((high >> 19) & 0x1fff) << 4) {
+            continue;
+        }
         const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + ns.cbuf_index * 2];
         u64 ptr_val{};
-        if (!qmd_view.ReadPatchedBytes(split, qmd_mem, cbuf_addr + ns.cbuf_offset, &ptr_val,
-                                       sizeof(ptr_val)) ||
-            ptr_val != 0) {
+        const bool read = qmd_view.ReadPatchedBytes(split, qmd_mem, cbuf_addr + ns.cbuf_offset,
+                                                    &ptr_val, sizeof(ptr_val));
+        if (!read || ptr_val != 0) {
+            if (static u32 logged{}; VideoCommon::Nx2WriterStats::Enabled() && logged < 40) {
+                ++logged;
+                LOG_INFO(HW_GPU, "Shader {:#x}: null slot c{}[{:#x}] {} {:#x}, {} bytes bound",
+                         code_addr, ns.cbuf_index, ns.cbuf_offset, read ? "holds" : "unreadable",
+                         ptr_val, ((high >> 19) & 0x1fff) << 4);
+            }
             return unplaced(Why::NullPointer);
         }
     }
