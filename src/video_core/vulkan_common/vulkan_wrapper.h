@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -1310,6 +1311,103 @@ private:
     const InstanceDispatch* dld = nullptr;
 };
 
+/// Consecutive pipeline barriers with no GPU work between them, merged into one. Each barrier can
+/// stall the whole GPU and flush its caches (Intel Arc), and the end of a render pass is often
+/// followed by a guest wait-for-idle and a compute barrier. The merged barrier's stages and
+/// accesses are the union of theirs, so it orders at least what they ordered, chains included.
+/// Barriers inside a render pass or with dependency flags are recorded as they come.
+/// LICHII_MERGE_BARRIERS=1 turns it on (Device's constructor).
+struct BarrierBatch {
+    static constexpr u32 MaxImages = 16;
+
+    VkCommandBuffer owner{};
+    const DeviceDispatch* owner_dld{};
+    /// The command buffer inside a render pass on this thread
+    VkCommandBuffer pass_owner{};
+    u32 count{};
+    u32 num_images{};
+    VkPipelineStageFlags src_stages{};
+    VkPipelineStageFlags dst_stages{};
+    VkAccessFlags src_access{};
+    VkAccessFlags dst_access{};
+    /// Layout transitions and queue family transfers. The other image and all buffer barriers
+    /// become part of the memory barrier.
+    std::array<VkImageMemoryBarrier, MaxImages> images;
+
+    static inline std::atomic<bool> enabled{};
+    static inline std::atomic<u64> requested{};
+    static inline std::atomic<u64> emitted{};
+
+    static BarrierBatch& Current() noexcept {
+        static thread_local BarrierBatch batch;
+        return batch;
+    }
+
+    /// False, with nothing changed, when these can't join the held ones.
+    bool Add(VkPipelineStageFlags src, VkPipelineStageFlags dst, Span<VkMemoryBarrier> memory,
+             Span<VkBufferMemoryBarrier> buffers, Span<VkImageMemoryBarrier> new_images) noexcept {
+        u32 added = 0;
+        for (const VkMemoryBarrier& barrier : memory) {
+            if (barrier.pNext != nullptr) {
+                return false;
+            }
+        }
+        for (const VkBufferMemoryBarrier& barrier : buffers) {
+            if (barrier.pNext != nullptr ||
+                barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex) {
+                return false;
+            }
+        }
+        for (const VkImageMemoryBarrier& barrier : new_images) {
+            if (barrier.pNext != nullptr) {
+                return false;
+            }
+            if (IsPlain(barrier)) {
+                continue;
+            }
+            // Two transitions of one image are ordered: they can't share a barrier.
+            for (u32 i = 0; i < num_images; ++i) {
+                if (images[i].image == barrier.image) {
+                    return false;
+                }
+            }
+            ++added;
+        }
+        if (num_images + added > MaxImages) {
+            return false;
+        }
+        if (count == 0) {
+            src_stages = dst_stages = 0;
+            src_access = dst_access = 0;
+        }
+        ++count;
+        src_stages |= src;
+        dst_stages |= dst;
+        for (const VkMemoryBarrier& barrier : memory) {
+            src_access |= barrier.srcAccessMask;
+            dst_access |= barrier.dstAccessMask;
+        }
+        for (const VkBufferMemoryBarrier& barrier : buffers) {
+            src_access |= barrier.srcAccessMask;
+            dst_access |= barrier.dstAccessMask;
+        }
+        for (const VkImageMemoryBarrier& barrier : new_images) {
+            src_access |= barrier.srcAccessMask;
+            dst_access |= barrier.dstAccessMask;
+            if (!IsPlain(barrier)) {
+                images[num_images++] = barrier;
+            }
+        }
+        return true;
+    }
+
+private:
+    static bool IsPlain(const VkImageMemoryBarrier& barrier) noexcept {
+        return barrier.oldLayout == barrier.newLayout &&
+               barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex;
+    }
+};
+
 class CommandBuffer {
 public:
     CommandBuffer() noexcept = default;
@@ -1321,7 +1419,9 @@ public:
         return &handle;
     }
 
+    /// Also for code that records on the handle directly: no barrier stays behind it.
     VkCommandBuffer operator*() const noexcept {
+        FlushBarriers();
         return handle;
     }
     void Begin(const VkCommandBufferBeginInfo& begin_info) const {
@@ -1329,33 +1429,36 @@ public:
     }
 
     void End() const {
+        FlushBarriers();
         Check(dld->vkEndCommandBuffer(handle));
     }
 
     void BeginRenderPass(const VkRenderPassBeginInfo& renderpass_bi,
                          VkSubpassContents contents) const noexcept {
-        dld->vkCmdBeginRenderPass(handle, &renderpass_bi, contents);
+        Work().vkCmdBeginRenderPass(handle, &renderpass_bi, contents);
+        BarrierBatch::Current().pass_owner = handle;
     }
 
     void EndRenderPass() const noexcept {
-        dld->vkCmdEndRenderPass(handle);
+        Work().vkCmdEndRenderPass(handle);
+        BarrierBatch::Current().pass_owner = VK_NULL_HANDLE;
     }
 
     void BeginQuery(VkQueryPool query_pool, u32 query, VkQueryControlFlags flags) const noexcept {
-        dld->vkCmdBeginQuery(handle, query_pool, query, flags);
+        Work().vkCmdBeginQuery(handle, query_pool, query, flags);
     }
 
     void EndQuery(VkQueryPool query_pool, u32 query) const noexcept {
-        dld->vkCmdEndQuery(handle, query_pool, query);
+        Work().vkCmdEndQuery(handle, query_pool, query);
     }
 
     void ResetQueryPool(VkQueryPool query_pool, u32 first, u32 count) const noexcept {
-        dld->vkCmdResetQueryPool(handle, query_pool, first, count);
+        Work().vkCmdResetQueryPool(handle, query_pool, first, count);
     }
 
     void WriteTimestamp(VkPipelineStageFlagBits stage, VkQueryPool query_pool,
                         u32 query) const noexcept {
-        dld->vkCmdWriteTimestamp(handle, stage, query_pool, query);
+        Work().vkCmdWriteTimestamp(handle, stage, query_pool, query);
     }
 
     void BindDescriptorSets(VkPipelineBindPoint bind_point, VkPipelineLayout layout, u32 first,
@@ -1390,161 +1493,144 @@ public:
 
     void Draw(u32 vertex_count, u32 instance_count, u32 first_vertex,
               u32 first_instance) const noexcept {
-        dld->vkCmdDraw(handle, vertex_count, instance_count, first_vertex, first_instance);
+        Work().vkCmdDraw(handle, vertex_count, instance_count, first_vertex, first_instance);
     }
 
     void DrawIndexed(u32 index_count, u32 instance_count, u32 first_index, u32 vertex_offset,
                      u32 first_instance) const noexcept {
-        dld->vkCmdDrawIndexed(handle, index_count, instance_count, first_index, vertex_offset,
+        Work().vkCmdDrawIndexed(handle, index_count, instance_count, first_index, vertex_offset,
                               first_instance);
     }
 
     void DrawIndirect(VkBuffer src_buffer, VkDeviceSize src_offset, u32 draw_count,
                       u32 stride) const noexcept {
-        dld->vkCmdDrawIndirect(handle, src_buffer, src_offset, draw_count, stride);
+        Work().vkCmdDrawIndirect(handle, src_buffer, src_offset, draw_count, stride);
     }
 
     void DrawIndexedIndirect(VkBuffer src_buffer, VkDeviceSize src_offset, u32 draw_count,
                              u32 stride) const noexcept {
-        dld->vkCmdDrawIndexedIndirect(handle, src_buffer, src_offset, draw_count, stride);
+        Work().vkCmdDrawIndexedIndirect(handle, src_buffer, src_offset, draw_count, stride);
     }
 
     void DrawMeshTasksEXT(u32 group_count_x, u32 group_count_y, u32 group_count_z) const noexcept {
-        dld->vkCmdDrawMeshTasksEXT(handle, group_count_x, group_count_y, group_count_z);
+        Work().vkCmdDrawMeshTasksEXT(handle, group_count_x, group_count_y, group_count_z);
     }
 
     void DrawIndirectCount(VkBuffer src_buffer, VkDeviceSize src_offset, VkBuffer count_buffer,
                            VkDeviceSize count_offset, u32 draw_count, u32 stride) const noexcept {
-        dld->vkCmdDrawIndirectCount(handle, src_buffer, src_offset, count_buffer, count_offset,
+        Work().vkCmdDrawIndirectCount(handle, src_buffer, src_offset, count_buffer, count_offset,
                                     draw_count, stride);
     }
 
     void DrawIndexedIndirectCount(VkBuffer src_buffer, VkDeviceSize src_offset,
                                   VkBuffer count_buffer, VkDeviceSize count_offset, u32 draw_count,
                                   u32 stride) const noexcept {
-        dld->vkCmdDrawIndexedIndirectCount(handle, src_buffer, src_offset, count_buffer,
+        Work().vkCmdDrawIndexedIndirectCount(handle, src_buffer, src_offset, count_buffer,
                                            count_offset, draw_count, stride);
     }
 
     void DrawIndirectByteCountEXT(u32 instance_count, u32 first_instance, VkBuffer counter_buffer,
                                   VkDeviceSize counter_buffer_offset, u32 counter_offset,
                                   u32 stride) {
-        dld->vkCmdDrawIndirectByteCountEXT(handle, instance_count, first_instance, counter_buffer,
+        Work().vkCmdDrawIndirectByteCountEXT(handle, instance_count, first_instance, counter_buffer,
                                            counter_buffer_offset, counter_offset, stride);
     }
 
     void ClearAttachments(Span<VkClearAttachment> attachments,
                           Span<VkClearRect> rects) const noexcept {
-        dld->vkCmdClearAttachments(handle, attachments.size(), attachments.data(), rects.size(),
+        Work().vkCmdClearAttachments(handle, attachments.size(), attachments.data(), rects.size(),
                                    rects.data());
     }
 
     void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,
                          Span<VkImageSubresourceRange> ranges) {
-        dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
+        Work().vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
     }
 
     void ClearDepthStencilImage(VkImage image, VkImageLayout layout, VkClearDepthStencilValue value,
                                 Span<VkImageSubresourceRange> ranges) {
-        dld->vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
+        Work().vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
                                          ranges.data());
     }
 
     void BlitImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                    VkImageLayout dst_layout, Span<VkImageBlit> regions,
                    VkFilter filter) const noexcept {
-        dld->vkCmdBlitImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
+        Work().vkCmdBlitImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data(), filter);
     }
 
     void ResolveImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                       VkImageLayout dst_layout, Span<VkImageResolve> regions) {
-        dld->vkCmdResolveImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
+        Work().vkCmdResolveImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                                regions.data());
     }
 
     void Dispatch(u32 x, u32 y, u32 z) const noexcept {
-        dld->vkCmdDispatch(handle, x, y, z);
+        Work().vkCmdDispatch(handle, x, y, z);
     }
 
     void DispatchIndirect(VkBuffer indirect_buffer, VkDeviceSize offset) const noexcept {
-        dld->vkCmdDispatchIndirect(handle, indirect_buffer, offset);
+        Work().vkCmdDispatchIndirect(handle, indirect_buffer, offset);
     }
 
+    /// Records the barrier, or holds it to merge it with those that follow (BarrierBatch).
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
                          Span<VkBufferMemoryBarrier> buffer_barriers,
                          Span<VkImageMemoryBarrier> image_barriers) const noexcept {
-        static constexpr u32 MaxBarriers = 16;
-        if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
-            buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
-            const auto src_stage_mask2 = static_cast<VkPipelineStageFlags2>(src_stage_mask);
-            const auto dst_stage_mask2 = static_cast<VkPipelineStageFlags2>(dst_stage_mask);
-
-            std::array<VkMemoryBarrier2, MaxBarriers> memory_barriers2;
-            for (u32 i = 0; i < memory_barriers.size(); ++i) {
-                memory_barriers2[i] = VkMemoryBarrier2{
-                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                    .pNext = nullptr,
-                    .srcStageMask = src_stage_mask2,
-                    .srcAccessMask = static_cast<VkAccessFlags2>(memory_barriers[i].srcAccessMask),
-                    .dstStageMask = dst_stage_mask2,
-                    .dstAccessMask = static_cast<VkAccessFlags2>(memory_barriers[i].dstAccessMask),
-                };
-            }
-            std::array<VkBufferMemoryBarrier2, MaxBarriers> buffer_barriers2;
-            for (u32 i = 0; i < buffer_barriers.size(); ++i) {
-                const auto& barrier = buffer_barriers[i];
-                buffer_barriers2[i] = VkBufferMemoryBarrier2{
-                    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
-                    .pNext = nullptr,
-                    .srcStageMask = src_stage_mask2,
-                    .srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask),
-                    .dstStageMask = dst_stage_mask2,
-                    .dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask),
-                    .srcQueueFamilyIndex = barrier.srcQueueFamilyIndex,
-                    .dstQueueFamilyIndex = barrier.dstQueueFamilyIndex,
-                    .buffer = barrier.buffer,
-                    .offset = barrier.offset,
-                    .size = barrier.size,
-                };
-            }
-            std::array<VkImageMemoryBarrier2, MaxBarriers> image_barriers2;
-            for (u32 i = 0; i < image_barriers.size(); ++i) {
-                const auto& barrier = image_barriers[i];
-                image_barriers2[i] = VkImageMemoryBarrier2{
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                    .pNext = nullptr,
-                    .srcStageMask = src_stage_mask2,
-                    .srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask),
-                    .dstStageMask = dst_stage_mask2,
-                    .dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask),
-                    .oldLayout = barrier.oldLayout,
-                    .newLayout = barrier.newLayout,
-                    .srcQueueFamilyIndex = barrier.srcQueueFamilyIndex,
-                    .dstQueueFamilyIndex = barrier.dstQueueFamilyIndex,
-                    .image = barrier.image,
-                    .subresourceRange = barrier.subresourceRange,
-                };
-            }
-            const VkDependencyInfo dependency_info{
-                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                .pNext = nullptr,
-                .dependencyFlags = dependency_flags,
-                .memoryBarrierCount = memory_barriers.size(),
-                .pMemoryBarriers = memory_barriers2.data(),
-                .bufferMemoryBarrierCount = buffer_barriers.size(),
-                .pBufferMemoryBarriers = buffer_barriers2.data(),
-                .imageMemoryBarrierCount = image_barriers.size(),
-                .pImageMemoryBarriers = image_barriers2.data(),
-            };
-            dld->vkCmdPipelineBarrier2(handle, &dependency_info);
+        BarrierBatch::requested.fetch_add(1, std::memory_order_relaxed);
+        if (!BarrierBatch::enabled.load(std::memory_order_relaxed)) {
+            BarrierBatch::emitted.fetch_add(1, std::memory_order_relaxed);
+            EmitPipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, memory_barriers,
+                                buffer_barriers, image_barriers);
             return;
         }
-        dld->vkCmdPipelineBarrier(handle, src_stage_mask, dst_stage_mask, dependency_flags,
-                                  memory_barriers.size(), memory_barriers.data(),
-                                  buffer_barriers.size(), buffer_barriers.data(),
-                                  image_barriers.size(), image_barriers.data());
+        BarrierBatch& batch = BarrierBatch::Current();
+        if (batch.count != 0 && batch.owner != handle) {
+            CommandBuffer{batch.owner, *batch.owner_dld}.FlushBarriers();
+        }
+        const bool in_pass = batch.pass_owner == handle;
+        if (in_pass || dependency_flags != 0 ||
+            !batch.Add(src_stage_mask, dst_stage_mask, memory_barriers, buffer_barriers,
+                       image_barriers)) {
+            FlushBarriers();
+            if (in_pass || dependency_flags != 0 ||
+                !batch.Add(src_stage_mask, dst_stage_mask, memory_barriers, buffer_barriers,
+                           image_barriers)) {
+                BarrierBatch::emitted.fetch_add(1, std::memory_order_relaxed);
+                EmitPipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags,
+                                    memory_barriers, buffer_barriers, image_barriers);
+                return;
+            }
+        }
+        batch.owner = handle;
+        batch.owner_dld = dld;
+    }
+
+    /// Records the barriers held for this command buffer. Every command that does GPU work calls
+    /// it first; whoever hands the command buffer to another thread must call it too.
+    void FlushBarriers() const noexcept {
+        BarrierBatch& batch = BarrierBatch::Current();
+        if (batch.count == 0 || batch.owner != handle) {
+            return;
+        }
+        const VkMemoryBarrier memory{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = batch.src_access,
+            .dstAccessMask = batch.dst_access,
+        };
+        for (u32 i = 0; i < batch.num_images; ++i) {
+            batch.images[i].srcAccessMask = batch.src_access;
+            batch.images[i].dstAccessMask = batch.dst_access;
+        }
+        const u32 num_images = batch.num_images;
+        batch.count = 0;
+        batch.num_images = 0;
+        BarrierBatch::emitted.fetch_add(1, std::memory_order_relaxed);
+        EmitPipelineBarrier(batch.src_stages, batch.dst_stages, 0, memory, {},
+                            Span<VkImageMemoryBarrier>(batch.images.data(), num_images));
     }
 
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
@@ -1584,42 +1670,42 @@ public:
 
     void CopyBufferToImage(VkBuffer src_buffer, VkImage dst_image, VkImageLayout dst_image_layout,
                            Span<VkBufferImageCopy> regions) const noexcept {
-        dld->vkCmdCopyBufferToImage(handle, src_buffer, dst_image, dst_image_layout, regions.size(),
+        Work().vkCmdCopyBufferToImage(handle, src_buffer, dst_image, dst_image_layout, regions.size(),
                                     regions.data());
     }
 
     void CopyBuffer(VkBuffer src_buffer, VkBuffer dst_buffer,
                     Span<VkBufferCopy> regions) const noexcept {
-        dld->vkCmdCopyBuffer(handle, src_buffer, dst_buffer, regions.size(), regions.data());
+        Work().vkCmdCopyBuffer(handle, src_buffer, dst_buffer, regions.size(), regions.data());
     }
 
     void CopyImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                    VkImageLayout dst_layout, Span<VkImageCopy> regions) const noexcept {
-        dld->vkCmdCopyImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
+        Work().vkCmdCopyImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data());
     }
 
     void CopyImageToBuffer(VkImage src_image, VkImageLayout src_layout, VkBuffer dst_buffer,
                            Span<VkBufferImageCopy> regions) const noexcept {
-        dld->vkCmdCopyImageToBuffer(handle, src_image, src_layout, dst_buffer, regions.size(),
+        Work().vkCmdCopyImageToBuffer(handle, src_image, src_layout, dst_buffer, regions.size(),
                                     regions.data());
     }
 
     void CopyQueryPoolResults(VkQueryPool query_pool, u32 first_query, u32 query_count,
                               VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize stride,
                               VkQueryResultFlags flags) const noexcept {
-        dld->vkCmdCopyQueryPoolResults(handle, query_pool, first_query, query_count, dst_buffer,
+        Work().vkCmdCopyQueryPoolResults(handle, query_pool, first_query, query_count, dst_buffer,
                                        dst_offset, stride, flags);
     }
 
     void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
                     u32 data) const noexcept {
-        dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
+        Work().vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
     }
 
     void UpdateBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize data_size,
                       const void* data) const noexcept {
-        dld->vkCmdUpdateBuffer(handle, dst_buffer, dst_offset, data_size, data);
+        Work().vkCmdUpdateBuffer(handle, dst_buffer, dst_offset, data_size, data);
     }
 
     void PushConstants(VkPipelineLayout layout, VkShaderStageFlags flags, u32 offset, u32 size,
@@ -1678,14 +1764,14 @@ public:
     }
 
     void SetEvent(VkEvent event, VkPipelineStageFlags stage_flags) const noexcept {
-        dld->vkCmdSetEvent(handle, event, stage_flags);
+        Work().vkCmdSetEvent(handle, event, stage_flags);
     }
 
     void WaitEvents(Span<VkEvent> events, VkPipelineStageFlags src_stage_mask,
                     VkPipelineStageFlags dst_stage_mask, Span<VkMemoryBarrier> memory_barriers,
                     Span<VkBufferMemoryBarrier> buffer_barriers,
                     Span<VkImageMemoryBarrier> image_barriers) const noexcept {
-        dld->vkCmdWaitEvents(handle, events.size(), events.data(), src_stage_mask, dst_stage_mask,
+        Work().vkCmdWaitEvents(handle, events.size(), events.data(), src_stage_mask, dst_stage_mask,
                              memory_barriers.size(), memory_barriers.data(), buffer_barriers.size(),
                              buffer_barriers.data(), image_barriers.size(), image_barriers.data());
     }
@@ -1827,24 +1913,24 @@ public:
     void BeginTransformFeedbackEXT(u32 first_counter_buffer, u32 counter_buffers_count,
                                    const VkBuffer* counter_buffers,
                                    const VkDeviceSize* counter_buffer_offsets) const noexcept {
-        dld->vkCmdBeginTransformFeedbackEXT(handle, first_counter_buffer, counter_buffers_count,
+        Work().vkCmdBeginTransformFeedbackEXT(handle, first_counter_buffer, counter_buffers_count,
                                             counter_buffers, counter_buffer_offsets);
     }
 
     void EndTransformFeedbackEXT(u32 first_counter_buffer, u32 counter_buffers_count,
                                  const VkBuffer* counter_buffers,
                                  const VkDeviceSize* counter_buffer_offsets) const noexcept {
-        dld->vkCmdEndTransformFeedbackEXT(handle, first_counter_buffer, counter_buffers_count,
+        Work().vkCmdEndTransformFeedbackEXT(handle, first_counter_buffer, counter_buffers_count,
                                           counter_buffers, counter_buffer_offsets);
     }
 
     void BeginConditionalRenderingEXT(
         const VkConditionalRenderingBeginInfoEXT& info) const noexcept {
-        dld->vkCmdBeginConditionalRenderingEXT(handle, &info);
+        Work().vkCmdBeginConditionalRenderingEXT(handle, &info);
     }
 
     void EndConditionalRenderingEXT() const noexcept {
-        dld->vkCmdEndConditionalRenderingEXT(handle);
+        Work().vkCmdEndConditionalRenderingEXT(handle);
     }
 
     void BeginDebugUtilsLabelEXT(const char* label, std::span<float, 4> color) const noexcept {
@@ -1854,14 +1940,98 @@ public:
             .pLabelName = label,
             .color{color[0], color[1], color[2], color[3]},
         };
-        dld->vkCmdBeginDebugUtilsLabelEXT(handle, &label_info);
+        Work().vkCmdBeginDebugUtilsLabelEXT(handle, &label_info);
     }
 
     void EndDebugUtilsLabelEXT() const noexcept {
-        dld->vkCmdEndDebugUtilsLabelEXT(handle);
+        Work().vkCmdEndDebugUtilsLabelEXT(handle);
     }
 
 private:
+    /// The dispatch table for a command that does GPU work: the held barriers go first.
+    const DeviceDispatch& Work() const noexcept {
+        if (BarrierBatch::Current().count != 0) [[unlikely]] {
+            FlushBarriers();
+        }
+        return *dld;
+    }
+
+    void EmitPipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
+                         VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
+                         Span<VkBufferMemoryBarrier> buffer_barriers,
+                         Span<VkImageMemoryBarrier> image_barriers) const noexcept {
+        static constexpr u32 MaxBarriers = 16;
+        if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
+            buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
+            const auto src_stage_mask2 = static_cast<VkPipelineStageFlags2>(src_stage_mask);
+            const auto dst_stage_mask2 = static_cast<VkPipelineStageFlags2>(dst_stage_mask);
+
+            std::array<VkMemoryBarrier2, MaxBarriers> memory_barriers2;
+            for (u32 i = 0; i < memory_barriers.size(); ++i) {
+                memory_barriers2[i] = VkMemoryBarrier2{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                    .pNext = nullptr,
+                    .srcStageMask = src_stage_mask2,
+                    .srcAccessMask = static_cast<VkAccessFlags2>(memory_barriers[i].srcAccessMask),
+                    .dstStageMask = dst_stage_mask2,
+                    .dstAccessMask = static_cast<VkAccessFlags2>(memory_barriers[i].dstAccessMask),
+                };
+            }
+            std::array<VkBufferMemoryBarrier2, MaxBarriers> buffer_barriers2;
+            for (u32 i = 0; i < buffer_barriers.size(); ++i) {
+                const auto& barrier = buffer_barriers[i];
+                buffer_barriers2[i] = VkBufferMemoryBarrier2{
+                    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                    .pNext = nullptr,
+                    .srcStageMask = src_stage_mask2,
+                    .srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask),
+                    .dstStageMask = dst_stage_mask2,
+                    .dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask),
+                    .srcQueueFamilyIndex = barrier.srcQueueFamilyIndex,
+                    .dstQueueFamilyIndex = barrier.dstQueueFamilyIndex,
+                    .buffer = barrier.buffer,
+                    .offset = barrier.offset,
+                    .size = barrier.size,
+                };
+            }
+            std::array<VkImageMemoryBarrier2, MaxBarriers> image_barriers2;
+            for (u32 i = 0; i < image_barriers.size(); ++i) {
+                const auto& barrier = image_barriers[i];
+                image_barriers2[i] = VkImageMemoryBarrier2{
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    .pNext = nullptr,
+                    .srcStageMask = src_stage_mask2,
+                    .srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask),
+                    .dstStageMask = dst_stage_mask2,
+                    .dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask),
+                    .oldLayout = barrier.oldLayout,
+                    .newLayout = barrier.newLayout,
+                    .srcQueueFamilyIndex = barrier.srcQueueFamilyIndex,
+                    .dstQueueFamilyIndex = barrier.dstQueueFamilyIndex,
+                    .image = barrier.image,
+                    .subresourceRange = barrier.subresourceRange,
+                };
+            }
+            const VkDependencyInfo dependency_info{
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .pNext = nullptr,
+                .dependencyFlags = dependency_flags,
+                .memoryBarrierCount = memory_barriers.size(),
+                .pMemoryBarriers = memory_barriers2.data(),
+                .bufferMemoryBarrierCount = buffer_barriers.size(),
+                .pBufferMemoryBarriers = buffer_barriers2.data(),
+                .imageMemoryBarrierCount = image_barriers.size(),
+                .pImageMemoryBarriers = image_barriers2.data(),
+            };
+            dld->vkCmdPipelineBarrier2(handle, &dependency_info);
+            return;
+        }
+        dld->vkCmdPipelineBarrier(handle, src_stage_mask, dst_stage_mask, dependency_flags,
+                                  memory_barriers.size(), memory_barriers.data(),
+                                  buffer_barriers.size(), buffer_barriers.data(),
+                                  image_barriers.size(), image_barriers.data());
+    }
+
     VkCommandBuffer handle;
     const DeviceDispatch* dld;
 };

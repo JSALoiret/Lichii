@@ -697,6 +697,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         LOG_INFO(Render_Vulkan, "No D24S8 depth attachments: Z24 depth is stored as a float");
     }
 
+    if (const char* value = std::getenv("LICHII_MERGE_BARRIERS"); value != nullptr) {
+        vk::BarrierBatch::enabled = value[0] == '1';
+        LOG_INFO(Render_Vulkan, "Merging of consecutive barriers: {}", value[0] == '1');
+    }
+
     supports_conditional_barriers =
         !is_intel_windows && driver_id != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
 
@@ -2066,7 +2071,12 @@ bool Device::GetSuitability(bool requires_swapchain) {
     // Disable VertexInputDynamicState on old Intel Windows drivers
     if (extensions.vertex_input_dynamic_state) {
         const u32 version = (properties.properties.driverVersion << 3) >> 3;
-        if ((driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && version < VK_MAKE_API_VERSION(27, 20, 100, 0))
+        // Intel's Windows driver packs its version as 18.14 bits (101.9261), which the comparison
+        // above reads as 0.x. LICHII_INTEL_VIDS=1 keeps the extension on 100.x and later.
+        const char* const intel_vids = std::getenv("LICHII_INTEL_VIDS");
+        const bool keep_intel = intel_vids != nullptr && intel_vids[0] == '1' &&
+                                (properties.properties.driverVersion >> 14) >= 100;
+        if ((driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && !keep_intel && version < VK_MAKE_API_VERSION(27, 20, 100, 0))
         || (driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && properties.properties.driverVersion < NvidiaDriverVersion(580, 119, 2))) {
             LOG_WARNING(Render_Vulkan, "Disabling broken VK_EXT_vertex_input_dynamic_state");
             RemoveExtensionFeature(extensions.vertex_input_dynamic_state, features.vertex_input_dynamic_state, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);

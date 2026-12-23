@@ -8,7 +8,8 @@
 
 namespace Common {
 
-GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors) {
+GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processors,
+                                      bool only_back) {
     GpuThreadPinning plan;
     if (processors.empty()) {
         return plan;
@@ -96,7 +97,8 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
         }
     }
 
-    const bool dedicate_render = cores.size() >= MinCoresForDedicatedRenderThread;
+    const bool dedicate_render =
+        !only_back && cores.size() >= MinCoresForDedicatedRenderThread;
     // Keep GPU front, back, and render inside the same L3 cache domain when possible.
     const std::vector<u32>& gpu_cores =
         (!restrict_domain && best_domain_cores.size() >= (dedicate_render ? 4u : 3u))
@@ -113,7 +115,11 @@ GpuThreadPinning PlanGpuThreadPinning(std::span<const LogicalProcessor> processo
         if (restrict_domain && processor.cache_domain != chosen_domain) {
             continue;
         }
-        if (processor.core == front_core) {
+        if (only_back && processor.core != back_core) {
+            plan.front.push_back(processor.id);
+            plan.render.push_back(processor.id);
+            plan.guest.push_back(processor.id);
+        } else if (processor.core == front_core) {
             plan.front.push_back(processor.id);
         } else if (processor.core == back_core) {
             plan.back.push_back(processor.id);

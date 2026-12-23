@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <string_view>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -915,7 +916,12 @@ void PinCurrentThread(PinnedRole role) {
         std::vector<ULONG> guest;
     };
     static const PinnedCpuSets pinned = [] {
-        const GpuThreadPinning plan = PlanGpuThreadPinning(CpuSets().processors);
+        const char* const plan_name = std::getenv("LICHII_PIN_PLAN");
+        const bool only_back = plan_name != nullptr && std::string_view{plan_name} == "back";
+        const GpuThreadPinning plan = PlanGpuThreadPinning(CpuSets().processors, only_back);
+        if (only_back) {
+            LOG_INFO(Common, "GPU thread pinning: LICHII_PIN_PLAN=back, only the back on its own core");
+        }
         if (plan.back_core_reserved) {
             LOG_INFO(Common,
                      "GPU thread pinning ({}-core SMT plan): back on a physical core, front, "

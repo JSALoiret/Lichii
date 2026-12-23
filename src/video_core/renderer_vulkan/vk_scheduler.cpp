@@ -86,6 +86,9 @@ void ReportSubmitCounts() {
              static_cast<double>(g_profile_renderpasses.exchange(0)) / seconds,
              static_cast<double>(g_profile_finishes.exchange(0)) / seconds,
              static_cast<double>(g_profile_finish_ns.exchange(0)) / 1e6 / seconds);
+    LOG_INFO(Render_Vulkan, "Pipeline barriers per second: {:.0f} requested, {:.0f} recorded",
+             static_cast<double>(vk::BarrierBatch::requested.exchange(0)) / seconds,
+             static_cast<double>(vk::BarrierBatch::emitted.exchange(0)) / seconds);
     MasterSemaphore::ReportWaitSamples(seconds);
     std::map<std::string_view, std::map<std::string, u64>> kinds;
     {
@@ -114,6 +117,7 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
         command->~Command();
         command = next;
     }
+    cmdbuf.FlushBarriers();
     submit = false;
     command_offset = 0;
     first = nullptr;

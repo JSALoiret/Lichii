@@ -516,6 +516,8 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
             options.out = Common::FS::ToU8String(argv[++i]);
         } else if (argument == "--frames" && has_value) {
             options.max_frames = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (argument == "--bench" && has_value) {
+            options.bench_interval = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (argument == "--record" && has_value) {
             options.record = Common::FS::ToU8String(argv[++i]);
         } else if (argument == "--record-from" && has_value) {
