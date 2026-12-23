@@ -215,6 +215,8 @@ struct DeviceMemoryManagerAllocator {
     /// The device pages mapped since WarmMappedMemory's last pass, which empties it. Under
     /// mapping_guard.
     boost::icl::interval_set<size_t> warm_fresh;
+    /// The warm thread ended on an error: Map and Unmap stop noting pages for it.
+    std::atomic<bool> warm_stopped{false};
 
     /// Returns true when vaddr -> vaddr+size is fully contained in the buffer
     template <bool pin_area>
@@ -644,7 +646,7 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
     if (track) {
         TrackContinuityImpl(address, virtual_address, size, asid);
     }
-    if (WarmViewEnabled()) {
+    if (WarmViewEnabled() && !impl->warm_stopped.load(std::memory_order_relaxed)) {
         // The mapping is complete here. Warming is optional, so nothing it needs may fail the
         // caller: pages that could not be noted are only not read ahead.
         try {
@@ -657,7 +659,12 @@ void DeviceMemoryManager<Traits>::Map(DAddr address, VAddr virtual_address, size
                     try {
                         WarmMappedMemory(stop);
                     } catch (const std::bad_alloc&) {
+                        impl->warm_stopped.store(true, std::memory_order_relaxed);
                         LOG_WARNING(HW_Memory, "Out of memory, warm view stopped");
+                    } catch (const std::system_error& error) {
+                        // A lock or the wait failed.
+                        impl->warm_stopped.store(true, std::memory_order_relaxed);
+                        LOG_WARNING(HW_Memory, "Warm view stopped: {}", error.what());
                     }
                 }};
             }
@@ -709,7 +716,7 @@ void DeviceMemoryManager<Traits>::Unmap(DAddr address, size_t size) {
         }
     }
     translation_generation.fetch_add(1, std::memory_order_release);
-    if (WarmViewEnabled()) {
+    if (WarmViewEnabled() && !impl->warm_stopped.load(std::memory_order_relaxed)) {
         try {
             impl->warm_pages.subtract(
                 boost::icl::interval<size_t>::right_open(start_page_d, start_page_d + num_pages));

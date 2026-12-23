@@ -923,8 +923,10 @@ struct System::Impl {
     std::optional<Service::KernelHelpers::ServiceContext> general_channel_context;
     std::optional<Service::Event> general_channel_event;
     std::optional<Core::PerfStats> perf_stats;
-    std::optional<Tegra::Host1x::Host1x> host1x_core;
+    // Before host1x_core, so destroyed after it: its memory manager's warm thread reads the
+    // device memory until it joins.
     std::optional<Core::DeviceMemory> device_memory;
+    std::optional<Tegra::Host1x::Host1x> host1x_core;
     bool guest_memory_released{};
 #ifdef HAS_HYPERVISOR
     bool allow_hypervisor_for_load{true};
