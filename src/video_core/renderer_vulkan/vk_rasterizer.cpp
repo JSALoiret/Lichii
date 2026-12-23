@@ -4476,6 +4476,16 @@ void RasterizerVulkan::Query(GPUVAddr gpu_addr, VideoCommon::QueryType type,
                              VideoCommon::QueryPropertiesFlags flags, u32 payload, u32 subreport) {
     using VideoCommon::GpuSplit;
     const bool is_fence = True(flags & VideoCommon::QueryPropertiesFlags::IsAFence);
+    if (is_fence && type == VideoCommon::QueryType::Payload &&
+        VideoCommon::LichiiTune::payload_now.load(std::memory_order_relaxed) &&
+        !Settings::IsGPULevelHigh()) {
+        // The value is known: a fence commits the downloads sent before it, and the value lands
+        // without waiting for the host GPU (GpuSplit::ReportLanding).
+        SignalReference();
+        Query(gpu_addr, type, flags & ~VideoCommon::QueryPropertiesFlags::IsAFence, payload,
+              subreport);
+        return;
+    }
     const bool lends = GpuSplit::LendsToRender();
     const GPUVAddr gpu_page = gpu_addr & ~GPUVAddr{0xfff};
     const u64 page_off = gpu_addr & 0xfff;

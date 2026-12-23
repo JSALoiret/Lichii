@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 
 #include "common/common_types.h"
 
@@ -17,6 +18,17 @@ inline std::atomic<s64> fence_us{-1};
 inline std::atomic<u32> draws{0};
 /// Submit early when the GPU is idle.
 inline std::atomic<bool> idle_gpu{true};
+
+inline s64 EnvInt(const char* name, s64 fallback) {
+    const char* const value = std::getenv(name);
+    return value != nullptr && *value != '\0' ? std::atoll(value) : fallback;
+}
+
+/// A fence-flagged payload report lands as the back runs it: its value is known when it is sent,
+/// so only counter reports wait for the host GPU (LICHII_PAYLOAD_NOW).
+inline std::atomic<bool> payload_now{EnvInt("LICHII_PAYLOAD_NOW", 0) != 0};
+/// A waiting acquire drains the split at most once in this many microseconds (LICHII_VALVE_US).
+inline std::atomic<s64> valve_us{EnvInt("LICHII_VALVE_US", 1000)};
 
 /// Merging of consecutive barriers (LICHII_MERGE_BARRIERS), in vulkan_device.cpp.
 void SetMergeBarriers(bool on);

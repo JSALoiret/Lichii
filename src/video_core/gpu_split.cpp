@@ -34,6 +34,7 @@
 #include "video_core/engines/engine_interface.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu_split.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_async_readback.h"
@@ -695,7 +696,8 @@ bool GpuSplit::WaitForSync() {
 }
 
 GpuSplit::Landing GpuSplit::ReportLanding(bool fence_flagged) {
-    return fence_flagged || Settings::IsGPULevelHigh() ? Landing::Fenced : Landing::AtRun;
+    const bool held = fence_flagged && !LichiiTune::payload_now.load(std::memory_order_relaxed);
+    return held || Settings::IsGPULevelHigh() ? Landing::Fenced : Landing::AtRun;
 }
 
 GpuSplit::Landing GpuSplit::FenceLanding() {

@@ -681,12 +681,20 @@ json Tune(ToolState&, const json& params) {
     if (params.contains("idle_gpu")) {
         idle_gpu = params.at("idle_gpu").get<bool>();
     }
+    if (params.contains("payload_now")) {
+        payload_now = params.at("payload_now").get<bool>();
+    }
+    if (params.contains("valve_us")) {
+        valve_us = params.at("valve_us").get<s64>();
+    }
     if (params.contains("merge_barriers")) {
         SetMergeBarriers(params.at("merge_barriers").get<bool>());
     }
     return {{"fence_us", fence_us.load()},
             {"draws", draws.load()},
             {"idle_gpu", idle_gpu.load()},
+            {"payload_now", payload_now.load()},
+            {"valve_us", valve_us.load()},
             {"merge_barriers", MergeBarriers()}};
 }
 

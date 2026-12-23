@@ -10,6 +10,7 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dma_pusher.h"
@@ -360,7 +361,9 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
             return true;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now - pending_acquire->last_drain < std::chrono::milliseconds{1}) {
+        if (now - pending_acquire->last_drain <
+            std::chrono::microseconds{VideoCommon::LichiiTune::valve_us.load(
+                std::memory_order_relaxed)}) {
             VideoCommon::Count(stats.polls);
             VerifyWithoutDrain(dma_pusher, *pending_acquire, check);
             return false;
