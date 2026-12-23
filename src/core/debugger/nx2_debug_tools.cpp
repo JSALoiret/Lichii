@@ -684,6 +684,12 @@ json Tune(ToolState&, const json& params) {
     if (params.contains("payload_now")) {
         payload_now = params.at("payload_now").get<bool>();
     }
+    if (params.contains("front_poll_us")) {
+        front_poll_us = params.at("front_poll_us").get<s64>();
+    }
+    if (params.contains("idle_us")) {
+        idle_us = params.at("idle_us").get<s64>();
+    }
     if (params.contains("turbo")) {
         turbo = params.at("turbo").get<bool>();
     }
@@ -699,6 +705,8 @@ json Tune(ToolState&, const json& params) {
             {"payload_now", payload_now.load()},
             {"valve_us", valve_us.load()},
             {"turbo", turbo.load()},
+            {"front_poll_us", front_poll_us.load()},
+            {"idle_us", idle_us.load()},
             {"merge_barriers", MergeBarriers()}};
 }
 

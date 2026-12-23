@@ -25,6 +25,7 @@
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/gpu_split.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_back_idle_trace.h"
 #include "video_core/nx2_fast_draw.h"
@@ -84,7 +85,6 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         // For this long after that the thread waits in hardware, then it blocks in the OS. In
         // hardware it looks at the words the channels wait on every WordCheckPeriod and polls the
         // channels in full every PendingPollPeriod.
-        constexpr std::chrono::nanoseconds PendingPoll = std::chrono::microseconds{500};
         constexpr std::chrono::nanoseconds PendingPollPeriod = std::chrono::microseconds{20};
         constexpr std::chrono::nanoseconds WordCheckPeriod = std::chrono::microseconds{2};
         // How the last wait ended, counted when a channel moves after it.
@@ -151,6 +151,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     Profile::Scope scope{Profile::Zone::PendingSleep};
                     split.SettleIdleBack();
                     const auto now = std::chrono::steady_clock::now();
+                    const std::chrono::nanoseconds PendingPoll = std::chrono::microseconds{
+                        VideoCommon::LichiiTune::front_poll_us.load(std::memory_order_relaxed)};
                     bool woken = false;
                     if (now - last_progress < PendingPoll) {
                         VideoCommon::Count(acquire_stats.front_polls);

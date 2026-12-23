@@ -4,12 +4,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <span>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -440,6 +445,52 @@ void CheckLiveRead(LiveReadReason reason, const CommandListHeader& header,
 
 } // Anonymous namespace
 
+namespace {
+
+/// LICHII_LIST_STATS=1: which command lists the channels waited for in 10 s, by the engine and
+/// method they continue. Runs on the front.
+void NoteListKind(u32 engine, u32 method, u32 left, u32 words, u64 page,
+                  std::chrono::steady_clock::time_point begin) {
+    static const bool stats = std::getenv("LICHII_LIST_STATS") != nullptr;
+    if (!stats) {
+        return;
+    }
+    using Clock = std::chrono::steady_clock;
+    struct Kind {
+        u64 count{};
+        double ms{};
+        std::map<u64, double> pages;
+    };
+    static std::map<std::array<u32, 4>, Kind> kinds;
+    static Clock::time_point next{Clock::now() + std::chrono::seconds{10}};
+    const auto now = Clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - begin).count();
+    Kind& kind = kinds[{engine, left != 0 ? method : 0, left, words}];
+    ++kind.count;
+    kind.ms += ms;
+    kind.pages[page] += ms;
+    if (now < next) {
+        return;
+    }
+    next = now + std::chrono::seconds{10};
+    std::vector<std::pair<double, std::string>> lines;
+    for (const auto& [key, k] : kinds) {
+        lines.emplace_back(k.ms, fmt::format("engine {:#x} method {:#x} left {} words {}: {} in "
+                                             "{:.0f} ms, {} pages",
+                                             key[0], key[1], key[2], key[3], k.count, k.ms,
+                                             k.pages.size()));
+    }
+    std::ranges::sort(lines, std::greater{}, &std::pair<double, std::string>::first);
+    std::string text;
+    for (size_t i = 0; i < std::min<size_t>(lines.size(), 12); ++i) {
+        text += (i != 0 ? "; " : "") + lines[i].second;
+    }
+    LOG_INFO(HW_GPU, "Lists waited for in 10 s ({} kinds): {}", lines.size(), text);
+    kinds.clear();
+}
+
+} // Anonymous namespace
+
 bool DmaPusher::Step() {
     if (!ib_enable || dma_pushbuffer.empty()) {
         return false;
@@ -452,6 +503,11 @@ bool DmaPusher::Step() {
         }
         pending_list_tick.reset();
         resumed_list_read = true;
+        NoteListKind(dma_state.subchannel < max_subchannels
+                         ? static_cast<u32>(subchannel_type[dma_state.subchannel])
+                         : ~0U,
+                     dma_state.method, dma_state.method_count, pending_list_words,
+                     pending_list_page, pending_list_begin);
     }
     // Only for the entry that suspended: an acquire still waiting, the safe-read path or a stopped
     // split must not leave it set for a later list (which would then skip its writer wait).
@@ -1545,6 +1601,9 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
                 // The copy is still on the GPU: the channel waits for it without blocking the
                 // others (Step parses this entry again once IsGpuTickDone).
                 pending_list_tick = tick;
+                pending_list_begin = std::chrono::steady_clock::now();
+                pending_list_words = count;
+                pending_list_page = *device & ~u64{0xfff};
                 *pending = true;
                 return false;
             }

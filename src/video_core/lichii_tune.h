@@ -30,6 +30,13 @@ inline std::atomic<bool> payload_now{EnvInt("LICHII_PAYLOAD_NOW", 0) != 0};
 /// A waiting acquire drains the split at most once in this many microseconds (LICHII_VALVE_US).
 inline std::atomic<s64> valve_us{EnvInt("LICHII_VALVE_US", 1000)};
 
+/// The GPU thread waits in hardware for suspended channels this long before it sleeps in the OS
+/// (LICHII_FRONT_POLL_US).
+inline std::atomic<s64> front_poll_us{EnvInt("LICHII_FRONT_POLL_US", 500)};
+/// A submission is made early once the last one is this old and the host GPU is idle
+/// (LICHII_IDLE_US).
+inline std::atomic<s64> idle_us{EnvInt("LICHII_IDLE_US", 100)};
+
 /// Runs the load of "Force maximum clocks" (TurboMode) when that setting is on.
 inline std::atomic<bool> turbo{true};
 

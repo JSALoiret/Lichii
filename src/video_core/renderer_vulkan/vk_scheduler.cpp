@@ -287,7 +287,8 @@ bool Scheduler::IdleGpuAwaitsWork() {
     // sits idle, then what waits on that work (a command list copy, a fence-delayed semaphore
     // release) waits for the GPU to run all of it. 100 us left the least of that wait among 50,
     // 100 and 200 us.
-    static constexpr auto age = std::chrono::microseconds{100};
+    const auto age = std::chrono::microseconds{
+        VideoCommon::LichiiTune::idle_us.load(std::memory_order_relaxed)};
     if (!VideoCommon::LichiiTune::idle_gpu.load(std::memory_order_relaxed)) {
         return false;
     }

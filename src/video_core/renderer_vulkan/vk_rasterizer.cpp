@@ -4672,7 +4672,71 @@ VideoCore::RasterizerInterface::GpuWrittenList RasterizerVulkan::ReadGpuWrittenC
     }
 }
 
+namespace {
+
+/// LICHII_LIST_STATS=1: how long the front waited for the host GPU's list copies in 10 s, split at
+/// the moment their submission was made. Runs on the front.
+void NoteListWait(Scheduler& scheduler, u64 tick, bool done) {
+    using Clock = std::chrono::steady_clock;
+    static u64 current{};
+    static u64 ahead{};
+    static Clock::time_point begin{};
+    static Clock::time_point submitted{};
+    static Clock::time_point next{Clock::now() + std::chrono::seconds{10}};
+    static u64 waits{}, late{}, ahead_sum{};
+    static std::array<u64, 6> by_length{};
+    static std::array<double, 6> by_length_ms{};
+    static double unsubmitted_ms{}, gpu_ms{};
+    const auto now = Clock::now();
+    if (tick != current && !done) {
+        current = tick;
+        begin = now;
+        submitted = {};
+        ahead = tick - std::min(tick, scheduler.GetMasterSemaphore().KnownGpuTick());
+        late += scheduler.IsSubmitted(tick) ? 0 : 1;
+    }
+    if (tick == current && submitted == Clock::time_point{} && scheduler.IsSubmitted(tick)) {
+        submitted = now;
+    }
+    if (tick == current && done) {
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        const double total = ms(now - begin);
+        ++waits;
+        ahead_sum += ahead;
+        unsubmitted_ms += ms(submitted - begin);
+        gpu_ms += ms(now - submitted);
+        const size_t slot = total < 0.1 ? 0 : total < 0.3 ? 1 : total < 1 ? 2 : total < 3 ? 3
+                            : total < 6 ? 4 : 5;
+        ++by_length[slot];
+        by_length_ms[slot] += total;
+        current = 0;
+    }
+    if (now >= next) {
+        next = now + std::chrono::seconds{10};
+        LOG_INFO(HW_GPU,
+                 "List waits in 10 s: {} ({} not submitted yet, {:.1f} submissions ahead on "
+                 "average): {:.0f} ms before the submission, {:.0f} ms after; by length: "
+                 "<0.1 ms {} ({:.0f} ms), <0.3 {} ({:.0f}), <1 {} ({:.0f}), <3 {} ({:.0f}), <6 {} "
+                 "({:.0f}), more {} ({:.0f})",
+                 waits, late, waits != 0 ? static_cast<double>(ahead_sum) / waits : 0.0,
+                 unsubmitted_ms, gpu_ms, by_length[0], by_length_ms[0], by_length[1],
+                 by_length_ms[1], by_length[2], by_length_ms[2], by_length[3], by_length_ms[3],
+                 by_length[4], by_length_ms[4], by_length[5], by_length_ms[5]);
+        waits = late = ahead_sum = 0;
+        unsubmitted_ms = gpu_ms = 0;
+        by_length = {};
+        by_length_ms = {};
+    }
+}
+
+} // Anonymous namespace
+
 bool RasterizerVulkan::IsGpuTickDone(u64 tick) {
+    static const bool stats = std::getenv("LICHII_LIST_STATS") != nullptr;
+    if (stats) {
+        scheduler.GetMasterSemaphore().Refresh();
+        NoteListWait(scheduler, tick, scheduler.IsFree(tick));
+    }
     if (scheduler.IsFree(tick)) {
         return true;
     }

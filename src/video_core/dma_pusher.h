@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -393,6 +394,9 @@ public:
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     /// Host GPU tick of the command list copy this channel waits for (ReadGpuWrittenCommands).
     std::optional<u64> pending_list_tick;
+    std::chrono::steady_clock::time_point pending_list_begin{}; ///< LICHII_LIST_STATS
+    u64 pending_list_page{};
+    u32 pending_list_words{};
     /// The entry parsed next was suspended on pending_list_tick, which is done now.
     bool resumed_list_read{};
     /// When the channel suspended on pending_list_tick (EDEN_NX2_LIST_MACRO_TRACE), else 0.
