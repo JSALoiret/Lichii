@@ -522,6 +522,13 @@ bool Replayer::Present(const Record& record, std::string& error) {
             return false;
         }
     }
+    const bool bench = options.bench_interval != 0;
+    if (bench && presents % options.bench_interval != 0) {
+        system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
+        ++presents;
+        stop = stop || (options.max_frames != 0 && presents >= options.max_frames);
+        return true;
+    }
     // A composite runs at the GPU thread's next tick, which can come before commands still
     // queued: let those finish first, as they had when the present was recorded.
     std::promise<void> drained;
@@ -540,6 +547,19 @@ bool Replayer::Present(const Record& record, std::string& error) {
         return false;
     }
     const auto now = Clock::now();
+    if (bench) {
+        if (presents != 0) {
+            const double ms = std::chrono::duration<double, std::milli>(now - last_frame).count() /
+                              options.bench_interval;
+            frames.push_back({{"index", presents}, {"ms", ms}});
+            LOG_INFO(HW_GPU, "Replay bench: presents {} to {}: {:.3f} ms each",
+                     presents - options.bench_interval, presents, ms);
+        }
+        last_frame = Clock::now();
+        ++presents;
+        stop = stop || (options.max_frames != 0 && presents >= options.max_frames);
+        return true;
+    }
     for (size_t i = 0; i < pixels.size(); i += 4) {
         std::swap(pixels[i], pixels[i + 2]);
     }

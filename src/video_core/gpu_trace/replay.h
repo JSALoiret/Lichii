@@ -25,6 +25,9 @@ struct ReplayOptions {
     std::filesystem::path record;
     u32 record_from = 0;
     u32 record_presents = 0;
+    /// Times the replay instead of writing PNG files: only one present in this many waits for the
+    /// GPU, and frames.json holds the average time of the presents since the previous one.
+    u32 bench_interval = 0;
 };
 
 /// Replays a GPU trace without a window: restores the snapshot, feeds the recorded records

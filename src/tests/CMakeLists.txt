@@ -17,6 +17,7 @@ add_executable(tests
     video_core/vk_shader_pool_reuse.cpp
     video_core/buffer_cache_ports.cpp
     video_core/astc_decompress.cpp
+    video_core/barrier_batch.cpp
     video_core/bcn_compress.cpp
     video_core/unswizzle_workers.cpp
     video_core/block_linear_swizzle.cpp

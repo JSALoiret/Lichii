@@ -150,6 +150,18 @@ TEST_CASE("Core pinning: 6 cores, 12 threads", "[common][core_pinning]") {
     CheckCoresAreDedicated(processors, plan);
 }
 
+TEST_CASE("Core pinning: two 3-core CCXs, only the back gets a core", "[common][core_pinning]") {
+    std::vector<LogicalProcessor> processors;
+    AddCores(processors, 3, 2, 0, 0);
+    AddCores(processors, 3, 2, 0, 1);
+    const auto plan = Common::PlanGpuThreadPinning(processors, true);
+    const auto others = Concat(Ids(0, 4), Ids(6, 6));
+    REQUIRE(plan.back == Ids(4, 2));
+    REQUIRE(plan.front == others);
+    REQUIRE(plan.render == others);
+    REQUIRE(plan.guest == others);
+}
+
 TEST_CASE("Core pinning: 6 cores without SMT", "[common][core_pinning]") {
     const auto processors = Uniform(6, 1);
     const auto plan = Common::PlanGpuThreadPinning(processors);
