@@ -40,11 +40,13 @@ template <typename Lock, typename Query>
                 // A failed query need not have left the addresses intact.
                 info[i].VirtualAddress = begin + (first + i) * page_size;
                 if (!query(GetCurrentProcess(), &info[i], static_cast<DWORD>(sizeof(info[i])))) {
-                    // Still unknown. Try to keep a reader's page resident, but release any
-                    // partial lock even if the host refuses this call too.
+                    // Still unknown. Lock then unlock so a partial lock is released and a
+                    // reader's page stays resident. If this lock fails, the page was not
+                    // locked: unlocking it would evict a reader.
                     void* const page = begin + (first + i) * page_size;
-                    VirtualLock(page, page_size);
-                    VirtualUnlock(page, page_size);
+                    if (lock(page, page_size)) {
+                        VirtualUnlock(page, page_size);
+                    }
                     continue;
                 }
             }

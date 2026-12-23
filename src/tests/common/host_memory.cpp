@@ -369,10 +369,13 @@ TEST_CASE("HostMemory: A failed working set query after a partial lock", "[commo
         backing[Page] = 42;
         REQUIRE(IsResident(backing + Page));
         bool locked = false;
-        const auto refuse = [&](void* address, size_t) {
-            locked = VirtualLock(address, Page) != 0;
-            SetLastError(ERROR_WORKING_SET_QUOTA);
-            return false;
+        const auto refuse = [&](void* address, size_t length) {
+            if (length > Page) {
+                locked = VirtualLock(address, Page) != 0;
+                SetLastError(ERROR_WORKING_SET_QUOTA);
+                return false;
+            }
+            return VirtualLock(address, length) != 0;
         };
         size_t queries = 0;
         const auto query = [&](HANDLE process, PSAPI_WORKING_SET_EX_INFORMATION* info,
@@ -398,6 +401,28 @@ TEST_CASE("HostMemory: A failed working set query after a partial lock", "[commo
         CHECK(IsResident(backing + Page));
         CHECK(backing[Page] == 42);
     }
+
+    // Both queries fail and the fallback lock is refused. The reader's page must stay.
+    backing[Page] = 42;
+    REQUIRE(IsResident(backing + Page));
+    const auto refuse_all = [&](void*, size_t) {
+        SetLastError(ERROR_WORKING_SET_QUOTA);
+        return false;
+    };
+    const auto fail_query = [&](HANDLE, PSAPI_WORKING_SET_EX_INFORMATION* info, DWORD) -> BOOL {
+        info->VirtualAddress = nullptr;
+        SetLastError(ERROR_BAD_LENGTH);
+        return FALSE;
+    };
+    const bool refused =
+        Common::HostMemoryDetail::MakeResident(backing, 2 * Page, Page, refuse_all, fail_query);
+    const DWORD error = GetLastError();
+    CHECK(!refused);
+    CHECK(error == ERROR_WORKING_SET_QUOTA);
+    CHECK(!IsLocked(backing));
+    CHECK(!IsLocked(backing + Page));
+    CHECK(IsResident(backing + Page));
+    CHECK(backing[Page] == 42);
 }
 
 TEST_CASE("HostMemory: WarmBacking leaves nothing locked and takes nothing out when the host "
