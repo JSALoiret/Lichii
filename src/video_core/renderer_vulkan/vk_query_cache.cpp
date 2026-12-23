@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
+#include "video_core/lichii_tune.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
@@ -368,18 +369,22 @@ public:
                     .size = amount * SamplesQueryBank::QUERY_SIZE,
                 };
 
+                const VkQueryResultFlags wait =
+                    VideoCommon::LichiiTune::no_query_wait.load(std::memory_order_relaxed)
+                        ? 0
+                        : VK_QUERY_RESULT_WAIT_BIT;
                 if (!wait_on_last || amount == 1) {
                     cmdbuf.CopyQueryPoolResults(
                         query_pool, static_cast<u32>(start), static_cast<u32>(amount), buffer,
                         static_cast<u32>(base_offset), SamplesQueryBank::QUERY_SIZE,
-                        VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_64_BIT);
+                        wait | VK_QUERY_RESULT_64_BIT);
                 } else {
                     const size_t last = amount - 1;
                     const VkDeviceSize last_offset =
                         base_offset + last * SamplesQueryBank::QUERY_SIZE;
                     cmdbuf.CopyQueryPoolResults(query_pool, static_cast<u32>(start + last), 1,
                                                 buffer, last_offset, SamplesQueryBank::QUERY_SIZE,
-                                                VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_64_BIT);
+                                                wait | VK_QUERY_RESULT_64_BIT);
                     // Orders the unwaited copy after the waited one.
                     const VkBufferMemoryBarrier waited_barrier{
                         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,

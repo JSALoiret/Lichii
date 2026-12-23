@@ -699,7 +699,23 @@ json Tune(ToolState&, const json& params) {
     if (params.contains("merge_barriers")) {
         SetMergeBarriers(params.at("merge_barriers").get<bool>());
     }
+    if (params.contains("no_dispatch_barrier")) {
+        no_dispatch_barrier = params.at("no_dispatch_barrier").get<u32>();
+    }
+    if (params.contains("no_query_wait")) {
+        no_query_wait = params.at("no_query_wait").get<bool>();
+    }
+    if (params.contains("no_pixels")) {
+        no_pixels = params.at("no_pixels").get<bool>();
+    }
+    if (params.contains("no_mesh")) {
+        no_mesh = params.at("no_mesh").get<bool>();
+    }
     return {{"fence_us", fence_us.load()},
+            {"no_dispatch_barrier", no_dispatch_barrier.load()},
+            {"no_query_wait", no_query_wait.load()},
+            {"no_pixels", no_pixels.load()},
+            {"no_mesh", no_mesh.load()},
             {"draws", draws.load()},
             {"idle_gpu", idle_gpu.load()},
             {"payload_now", payload_now.load()},

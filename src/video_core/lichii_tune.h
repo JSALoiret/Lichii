@@ -40,6 +40,17 @@ inline std::atomic<s64> idle_us{EnvInt("LICHII_IDLE_US", 100)};
 /// Runs the load of "Force maximum clocks" (TurboMode) when that setting is on.
 inline std::atomic<bool> turbo{true};
 
+/// Measurements only, none is safe to play with: each takes a cost of the host GPU away to tell
+/// how much the frame rate gains at most.
+/// 1: no barrier before a dispatch.
+inline std::atomic<u32> no_dispatch_barrier{0};
+/// Query results copied without waiting for them.
+inline std::atomic<bool> no_query_wait{false};
+/// Every scissor is 8x8: hardly any pixel.
+inline std::atomic<bool> no_pixels{false};
+/// Mesh draws are left out.
+inline std::atomic<bool> no_mesh{false};
+
 /// Merging of consecutive barriers (LICHII_MERGE_BARRIERS), in vulkan_device.cpp.
 void SetMergeBarriers(bool on);
 [[nodiscard]] bool MergeBarriers();

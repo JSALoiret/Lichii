@@ -366,6 +366,9 @@ constexpr float FAR_PLANE_DEPTH_BIAS = 16.0f;
 
 /// Earlier writes must be visible to a dispatch, including its indirect arguments.
 void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
+    if (VideoCommon::LichiiTune::no_dispatch_barrier.load(std::memory_order_relaxed) == 1) {
+        return;
+    }
     static constexpr VkMemoryBarrier READ_BARRIER{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .pNext = nullptr,
@@ -2499,7 +2502,10 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
                         if (scheduler.GraphicsPipelineMissing()) {
                             return;
                         }
-                        cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
+                        if (VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
                     });
             }
         } else {
@@ -2753,6 +2759,9 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         if (mesh_draw) {
             scheduler.Record([this, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf) {
                 if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                if (VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
                     return;
                 }
                 cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
@@ -7801,7 +7810,13 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
             std::array<VkRect2D, Maxwell::NumViewports> scissor_list{};
             scissor_list.fill(scissor);
             const vk::Span<VkRect2D> scissors(scissor_list.data(), num_scissors);
-            cmdbuf.SetScissor(0, scissors);
+            if (VideoCommon::LichiiTune::no_pixels.load(std::memory_order_relaxed)) {
+            std::array<VkRect2D, Maxwell::NumViewports> corner;
+            corner.fill(VkRect2D{{0, 0}, {8, 8}});
+            cmdbuf.SetScissor(0, vk::Span<VkRect2D>(corner.data(), num_scissors));
+            return;
+        }
+        cmdbuf.SetScissor(0, scissors);
         });
         return;
     }
@@ -7826,6 +7841,12 @@ void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs
     RecordDynamic([this, scissor_list](vk::CommandBuffer cmdbuf) {
         const u32 num_scissors = std::min<u32>(device.GetMaxViewports(), Maxwell::NumViewports);
         const vk::Span<VkRect2D> scissors(scissor_list.data(), num_scissors);
+        if (VideoCommon::LichiiTune::no_pixels.load(std::memory_order_relaxed)) {
+            std::array<VkRect2D, Maxwell::NumViewports> corner;
+            corner.fill(VkRect2D{{0, 0}, {8, 8}});
+            cmdbuf.SetScissor(0, vk::Span<VkRect2D>(corner.data(), num_scissors));
+            return;
+        }
         cmdbuf.SetScissor(0, scissors);
     });
 }
