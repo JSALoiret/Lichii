@@ -23,6 +23,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#include "common/host_memory_windows.h"
 #else
 #include <unistd.h>
 #endif
@@ -250,11 +251,15 @@ TEST_CASE("HostMemory: WarmBacking leaves out what a cold hint took out", "[comm
         std::jthread cold([&] {
             for (int rounds = 0; !done.load(std::memory_order_relaxed); pace(rounds)) {
                 mem.HintCold(BackingOffset, Pages * Page, ViewOffset);
+                // This hint can run before, during or after the neighbouring view is replaced.
+                mem.HintCold(OtherBackingOffset + Pages * Page, Pages * Page, OtherViewOffset);
             }
         });
         std::jthread mapper([&] {
             for (int rounds = 0; !done.load(std::memory_order_relaxed); pace(rounds)) {
-                mem.Map(OtherViewOffset, OtherBackingOffset, Pages * Page, PERMS, HEAP);
+                const size_t offset = OtherBackingOffset + (rounds % 2 == 0 ? 0 : Pages * Page);
+                mem.Map(OtherViewOffset, offset, Pages * Page, PERMS, HEAP);
+                mem.VirtualBasePointer()[OtherViewOffset] = 1;
                 mem.Protect(OtherViewOffset, 2 * Page, Common::MemoryPermission::Read);
                 mem.Unmap(OtherViewOffset + 2 * Page, 2 * Page, HEAP);
                 mem.Unmap(OtherViewOffset, Pages * Page, HEAP);
@@ -334,6 +339,64 @@ TEST_CASE("HostMemory: HintCold takes out pages that lie in more than one view",
             const u8 value = view[page * Page];
             CHECK(value == static_cast<u8>(page + 1));
         }
+    }
+
+    // The hint was queued before the hole was filled with a different backing page. Neither
+    // the whole range nor a hint for that page alone may take the replacement view out.
+    constexpr size_t Replacement = 0x980000;
+    mem.Map(ViewOffset + Page, Replacement, Page, PERMS, HEAP);
+    view[Page] = 42;
+    REQUIRE(IsResident(view_pages + Page));
+    mem.HintCold(BackingOffset, Pages * Page, ViewOffset);
+    CHECK(!IsResident(view_pages));
+    CHECK(IsResident(view_pages + Page));
+    CHECK(!IsResident(view_pages + 2 * Page));
+    CHECK(!IsResident(view_pages + 3 * Page));
+    mem.HintCold(BackingOffset + Page, Page, ViewOffset + Page);
+    CHECK(IsResident(view_pages + Page));
+    mem.HintCold(Replacement, Page, ViewOffset + Page);
+    CHECK(!IsResident(view_pages + Page));
+    CHECK(view[Page] == 42);
+}
+
+TEST_CASE("HostMemory: A failed working set query after a partial lock", "[common]") {
+    constexpr size_t Page = 0x1000;
+    HostMemory mem(1_MiB, 1_MiB);
+    REQUIRE(mem.BackingBasePointer() != nullptr);
+    u8* const backing = mem.BackingBasePointer();
+    for (const bool fail_single : {false, true}) {
+        // Refuse a run after locking just its first page. A reader brought in the second.
+        backing[Page] = 42;
+        REQUIRE(IsResident(backing + Page));
+        bool locked = false;
+        const auto refuse = [&](void* address, size_t) {
+            locked = VirtualLock(address, Page) != 0;
+            SetLastError(ERROR_WORKING_SET_QUOTA);
+            return false;
+        };
+        size_t queries = 0;
+        const auto query = [&](HANDLE process, PSAPI_WORKING_SET_EX_INFORMATION* info,
+                               DWORD bytes) -> BOOL {
+            ++queries;
+            if (fail_single || bytes > sizeof(*info)) {
+                info->VirtualAddress = nullptr;
+                SetLastError(ERROR_BAD_LENGTH);
+                return FALSE;
+            }
+            return K32QueryWorkingSetEx(process, info, bytes);
+        };
+        const bool result =
+            Common::HostMemoryDetail::MakeResident(backing, 2 * Page, Page, refuse, query);
+        const DWORD error = GetLastError();
+        REQUIRE(locked);
+        CHECK(!result);
+        CHECK(error == ERROR_WORKING_SET_QUOTA);
+        CHECK(queries == 3);
+        CHECK(!IsLocked(backing));
+        CHECK(!IsLocked(backing + Page));
+        CHECK(IsResident(backing));
+        CHECK(IsResident(backing + Page));
+        CHECK(backing[Page] == 42);
     }
 }
 
