@@ -11,6 +11,7 @@
 #include "video_core/host_shaders/vulkan_turbo_mode_comp_spv.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/renderer_vulkan/vk_turbo_mode.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
@@ -227,8 +228,9 @@ void TurboMode::Run(std::stop_token stop_token) {
         // Wait for the next graphics queue submission if necessary.
         std::unique_lock lk{m_submission_lock};
         m_submission_cv.wait(lk, stop_token, [this] {
-            return (std::chrono::steady_clock::now() - m_submission_time) <=
-                   std::chrono::milliseconds{100};
+            return VideoCommon::LichiiTune::turbo.load(std::memory_order_relaxed) &&
+                   (std::chrono::steady_clock::now() - m_submission_time) <=
+                       std::chrono::milliseconds{100};
         });
     }
 #if defined(__ANDROID__) && defined(ARCHITECTURE_arm64)

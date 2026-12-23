@@ -684,6 +684,9 @@ json Tune(ToolState&, const json& params) {
     if (params.contains("payload_now")) {
         payload_now = params.at("payload_now").get<bool>();
     }
+    if (params.contains("turbo")) {
+        turbo = params.at("turbo").get<bool>();
+    }
     if (params.contains("valve_us")) {
         valve_us = params.at("valve_us").get<s64>();
     }
@@ -695,6 +698,7 @@ json Tune(ToolState&, const json& params) {
             {"idle_gpu", idle_gpu.load()},
             {"payload_now", payload_now.load()},
             {"valve_us", valve_us.load()},
+            {"turbo", turbo.load()},
             {"merge_barriers", MergeBarriers()}};
 }
 

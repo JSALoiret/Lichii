@@ -30,6 +30,9 @@ inline std::atomic<bool> payload_now{EnvInt("LICHII_PAYLOAD_NOW", 0) != 0};
 /// A waiting acquire drains the split at most once in this many microseconds (LICHII_VALVE_US).
 inline std::atomic<s64> valve_us{EnvInt("LICHII_VALVE_US", 1000)};
 
+/// Runs the load of "Force maximum clocks" (TurboMode) when that setting is on.
+inline std::atomic<bool> turbo{true};
+
 /// Merging of consecutive barriers (LICHII_MERGE_BARRIERS), in vulkan_device.cpp.
 void SetMergeBarriers(bool on);
 [[nodiscard]] bool MergeBarriers();
