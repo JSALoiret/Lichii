@@ -18,7 +18,7 @@
 
 namespace VideoCommon::Nx2ComputeWrites {
 
-static constexpr size_t MaxWrittenSsbos = 16;
+static constexpr size_t MaxWrittenSsbos = 32;
 static constexpr size_t MaxNullPointerSlots = 8;
 static constexpr size_t TableSets = 2048;
 static constexpr size_t TableWays = 2;
@@ -27,6 +27,7 @@ struct WrittenSsboSlot {
     u8 cbuf_index{};
     u16 cbuf_offset{};
     u32 indirect_offset{~0U};
+    bool bindless_cbuf{}; ///< The word is a constant buffer descriptor: address and size
     Shader::StorageWriteExtent write_extent{};
 };
 
@@ -163,10 +164,7 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
             if (!desc.is_written) {
                 continue;
             }
-            // The slots hold plain pointers: a written buffer with a bindless constant buffer
-            // descriptor (only a global store marks one) can't be read as one.
-            if (desc.count != 1 || desc.cbuf_index >= 8 || schema.count >= MaxWrittenSsbos ||
-                desc.is_bindless_cbuf) {
+            if (desc.count != 1 || desc.cbuf_index >= 8 || schema.count >= MaxWrittenSsbos) {
                 ok = false;
                 break;
             }
@@ -174,6 +172,7 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
                 .cbuf_index = static_cast<u8>(desc.cbuf_index),
                 .cbuf_offset = static_cast<u16>(desc.cbuf_offset),
                 .indirect_offset = desc.indirect_offset,
+                .bindless_cbuf = desc.is_bindless_cbuf,
                 .write_extent = desc.write_extent,
             };
         }
@@ -186,6 +185,21 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
                                            &Shader::ImageBufferDescriptor::is_written)
                          ? Why::ImageBuffer
                          : Why::Descriptors;
+        if (Nx2WriterStats::Enabled()) {
+            std::string buffers;
+            for (const auto& desc : info.storage_buffers_descriptors) {
+                buffers += fmt::format(" c{}[{:#x}]{}{}{}{}", desc.cbuf_index, desc.cbuf_offset,
+                                       desc.count != 1 ? fmt::format("x{}", desc.count) : "",
+                                       desc.is_written ? "w" : "",
+                                       desc.is_bindless_cbuf ? "b" : "",
+                                       desc.indirect_offset != ~0U
+                                           ? fmt::format("+{:#x}", desc.indirect_offset)
+                                           : "");
+            }
+            LOG_INFO(HW_GPU, "Shader {:#x} can't be placed ({}), {} null slots:{}", code_addr,
+                     Nx2WriterStats::why_names[static_cast<size_t>(schema.why)],
+                     null_pointer_slots.size(), buffers);
+        }
     }
 
     auto& set = GetTable().sets[SetIndex(address_space, code_addr)];

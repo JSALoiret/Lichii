@@ -2784,6 +2784,22 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         }
         const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + slot.cbuf_index * 2];
         GPUVAddr ptr_addr = cbuf_addr + slot.cbuf_offset;
+        if (slot.bindless_cbuf) {
+            // As BufferCache::BindComputeStorageBuffer decodes it, on 256-byte bounds.
+            u64 descriptor{};
+            if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, &descriptor,
+                                           sizeof(descriptor))) {
+                return unplaced(Why::ConstantRead);
+            }
+            const GPUVAddr address = (descriptor & 0x00001fffffffffffULL) << 4;
+            const u64 size = ((descriptor >> 45) & 0x3ffffULL) << 4;
+            if (address != 0 && size != 0) {
+                const GPUVAddr begin = address & ~GPUVAddr{0xff};
+                split.NotePlacedWriter(memory_manager, begin,
+                                       ((address + size + 0xff) & ~GPUVAddr{0xff}) - begin);
+            }
+            continue;
+        }
         if (slot.indirect_offset != ~0U) {
             u64 holder{};
             if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, &holder, sizeof(holder))) {
