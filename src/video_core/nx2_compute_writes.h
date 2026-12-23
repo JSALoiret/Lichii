@@ -89,6 +89,18 @@ inline void InvalidateAll() noexcept {
     return keep;
 }
 
+/// LICHII_PLACE_GLOBAL_STORES=1: place the shaders that store through addresses they compute. The
+/// recompiler routes such a store to one of the storage buffers it marks written, and drops it when
+/// none holds the address (EmitContext::DefineGlobalMemoryFunctions), so those buffers are all it
+/// writes, as they are for the buffer cache.
+[[nodiscard]] inline bool PlaceGlobalStores() noexcept {
+    static const bool place = [] {
+        const char* const value = std::getenv("LICHII_PLACE_GLOBAL_STORES");
+        return value != nullptr && value[0] == '1';
+    }();
+    return place;
+}
+
 /// Forgets the shaders whose code starts in one of the ranges (device addresses).
 inline void Invalidate(std::span<const std::pair<u64, u64>> ranges) noexcept {
     Table& table = GetTable();
@@ -130,7 +142,8 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
     schema.address_space = address_space;
     schema.code_addr = code_addr;
     schema.generation = Generation();
-    bool ok = null_pointer_slots.size() <= MaxNullPointerSlots && !info.stores_global_memory &&
+    const bool global_store = info.stores_global_memory && !PlaceGlobalStores();
+    bool ok = null_pointer_slots.size() <= MaxNullPointerSlots && !global_store &&
               std::ranges::none_of(info.image_buffer_descriptors,
                                    &Shader::ImageBufferDescriptor::is_written);
     if (ok) {
@@ -150,7 +163,10 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
             if (!desc.is_written) {
                 continue;
             }
-            if (desc.count != 1 || desc.cbuf_index >= 8 || schema.count >= MaxWrittenSsbos) {
+            // The slots hold plain pointers: a written buffer with a bindless constant buffer
+            // descriptor (only a global store marks one) can't be read as one.
+            if (desc.count != 1 || desc.cbuf_index >= 8 || schema.count >= MaxWrittenSsbos ||
+                desc.is_bindless_cbuf) {
                 ok = false;
                 break;
             }
@@ -165,7 +181,7 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
     schema.placeable = ok;
     if (!ok) {
         using Why = Nx2WriterStats::Why;
-        schema.why = info.stores_global_memory ? Why::GlobalStore
+        schema.why = global_store ? Why::GlobalStore
                      : std::ranges::any_of(info.image_buffer_descriptors,
                                            &Shader::ImageBufferDescriptor::is_written)
                          ? Why::ImageBuffer
