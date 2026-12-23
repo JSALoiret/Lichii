@@ -101,6 +101,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
             Profile::Report();
             split.MaybeStart(system);
             split.ReportLendStats();
+            VideoCommon::Nx2WriterStats::MaybeReport();
             if (VideoCommon::g_acquire_counting) {
                 split.ReportAcquire();
             }

@@ -167,6 +167,7 @@ add_library(video_core STATIC
     nx2_list_indirect_stats.h
     nx2_lend_stats.h
     nx2_owed_words.h
+    nx2_writer_stats.h
     nx2_profile.h
     nx2_render_view.cpp
     nx2_render_view.h

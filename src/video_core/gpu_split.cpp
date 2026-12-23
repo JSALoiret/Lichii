@@ -1229,9 +1229,16 @@ void GpuSplit::NotePlacedWriter(DAddr device_begin, u64 size) {
         }
         if (placed_tail - placed_head == MaxPlacedWriters) {
             const u64 evicted_pos = placed_writers[placed_head++ & PlacedWritersMask].position;
-            last_writer_position = std::max(last_writer_position, evicted_pos);
+            if (evicted_pos > last_writer_position) {
+                last_writer_position = evicted_pos;
+                last_writer_tag = {Nx2WriterStats::Why::Evicted, 0};
+                Nx2WriterStats::Note(last_writer_tag);
+            }
             if (evicted_pos <= last_sync_position) {
-                synced_writer_position = std::max(synced_writer_position, evicted_pos);
+                if (evicted_pos > synced_writer_position) {
+                    synced_writer_position = evicted_pos;
+                    synced_writer_tag = {Nx2WriterStats::Why::Evicted, 0};
+                }
             }
         }
     }
@@ -1284,7 +1291,18 @@ bool GpuSplit::WaitForListCopyWriters(const Tegra::MemoryManager& memory, GPUVAd
                                       u64 size) {
     const u64 target =
         std::max(last_writer_position, PlacedWritersTarget(memory, address, size, write_position));
-    return WaitFor(std::min(target, write_position), DrainSite::ListCopies);
+    if (!Nx2WriterStats::Enabled()) {
+        return WaitFor(std::min(target, write_position), DrainSite::ListCopies);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const bool waited = WaitFor(std::min(target, write_position), DrainSite::ListCopies);
+    if (waited) {
+        Nx2WriterStats::Waited(target == last_writer_position
+                                   ? last_writer_tag
+                                   : Nx2WriterStats::Tag{Nx2WriterStats::Why::Placed, 1},
+                               std::chrono::steady_clock::now() - start);
+    }
+    return waited;
 }
 
 bool GpuSplit::WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVAddr address,
@@ -1299,7 +1317,18 @@ bool GpuSplit::WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVA
     if (target <= consumed_cache) {
         return false;
     }
-    return WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    if (!Nx2WriterStats::Enabled()) {
+        return WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const bool waited = WaitFor(std::min(target, write_position), DrainSite::ListWriters);
+    if (waited) {
+        Nx2WriterStats::Waited(target == synced_writer_position
+                                   ? synced_writer_tag
+                                   : Nx2WriterStats::Tag{Nx2WriterStats::Why::Placed, 0},
+                               std::chrono::steady_clock::now() - start);
+    }
+    return waited;
 }
 
 bool GpuSplit::WaitForSyncedWriters() {

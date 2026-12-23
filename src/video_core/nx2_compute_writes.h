@@ -12,6 +12,7 @@
 
 #include "common/common_types.h"
 #include "shader_recompiler/shader_info.h"
+#include "video_core/nx2_writer_stats.h"
 
 namespace VideoCommon::Nx2ComputeWrites {
 
@@ -37,6 +38,7 @@ struct Schema {
     u64 code_addr{};
     u64 generation{};
     bool placeable{};
+    Nx2WriterStats::Why why{}; ///< Why it isn't placeable
     u8 count{};
     u8 null_count{};
     std::array<WrittenSsboSlot, MaxWrittenSsbos> slots{};
@@ -110,6 +112,14 @@ inline void Publish(u64 address_space, u64 code_addr, const Shader::Info& info,
         }
     }
     schema.placeable = ok;
+    if (!ok) {
+        using Why = Nx2WriterStats::Why;
+        schema.why = info.stores_global_memory ? Why::GlobalStore
+                     : std::ranges::any_of(info.image_buffer_descriptors,
+                                           &Shader::ImageBufferDescriptor::is_written)
+                         ? Why::ImageBuffer
+                         : Why::Descriptors;
+    }
 
     auto& set = GetTable().sets[SetIndex(address_space, code_addr)];
     size_t target = 0;

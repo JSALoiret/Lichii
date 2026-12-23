@@ -2732,10 +2732,17 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
                                  const MemoryManager& memory_manager,
                                  const NativeQmdScheduler::Descriptor& qmd) {
     const GPUVAddr code_addr = (GPUVAddr{qmd[49] & 0x1ffff} << 32) | qmd[48];
-    VideoCommon::Nx2ComputeWrites::Schema schema;
-    if (!VideoCommon::Nx2ComputeWrites::Lookup(memory_manager.GetID(), code_addr, schema) ||
-        !schema.placeable) {
+    using Why = VideoCommon::Nx2WriterStats::Why;
+    const auto unplaced = [code_addr](Why why) {
+        VideoCommon::Nx2WriterStats::pending = {why, code_addr};
         return false;
+    };
+    VideoCommon::Nx2ComputeWrites::Schema schema;
+    if (!VideoCommon::Nx2ComputeWrites::Lookup(memory_manager.GetID(), code_addr, schema)) {
+        return unplaced(Why::ColdShader);
+    }
+    if (!schema.placeable) {
+        return unplaced(schema.why);
     }
     const u32 cbuf_mask = qmd[20] & 0xff;
     const FrontQmdMemory qmd_mem{memory_manager};
@@ -2746,14 +2753,14 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         }
         const u32 high = qmd[33 + ns.cbuf_index * 2];
         if ((high & 0x1ff00) != 0) {
-            return false;
+            return unplaced(Why::NullPointer);
         }
         const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + ns.cbuf_index * 2];
         u64 ptr_val{};
         if (!qmd_view.ReadPatchedBytes(split, qmd_mem, cbuf_addr + ns.cbuf_offset, &ptr_val,
                                        sizeof(ptr_val)) ||
             ptr_val != 0) {
-            return false;
+            return unplaced(Why::NullPointer);
         }
     }
     if (schema.count == 0) {
@@ -2773,14 +2780,14 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         }
         const u32 high = qmd[33 + slot.cbuf_index * 2];
         if ((high & 0x1ff00) != 0) {
-            return false;
+            return unplaced(Why::ConstantRead);
         }
         const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + slot.cbuf_index * 2];
         GPUVAddr ptr_addr = cbuf_addr + slot.cbuf_offset;
         if (slot.indirect_offset != ~0U) {
             u64 holder{};
             if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, &holder, sizeof(holder))) {
-                return false;
+                return unplaced(Why::ConstantRead);
             }
             if (holder == 0) {
                 continue;
@@ -2790,7 +2797,7 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         std::array<u64, 2> desc_words{};
         if (!qmd_view.ReadPatchedBytes(split, qmd_mem, ptr_addr, desc_words.data(),
                                        sizeof(desc_words))) {
-            return false;
+            return unplaced(Why::ConstantRead);
         }
         const GPUVAddr ssbo_addr = desc_words[0];
         if (ssbo_addr == 0) {
@@ -2853,13 +2860,14 @@ void KeplerCompute::FrontNoteWrites(VideoCommon::GpuSplit& split, FrontState& fs
     case 0xb0:
         if (SignalsQmd(method, argument)) {
             auto& view = GetFrontQmd();
+            VideoCommon::Nx2WriterStats::pending = {VideoCommon::Nx2WriterStats::Why::Unvalued, 0};
             const bool placed = view.Signal(
                 split, FrontQmdMemory{memory_manager}, GPUVAddr{fs.registers[0xad]} << 8, argument,
                 nullptr, [&](const NativeQmdScheduler::Descriptor& qmd) {
                     return PlaceNativeQmdWrites(split, view, memory_manager, qmd);
                 });
             if (!placed) {
-                split.NoteWriter();
+                split.NoteWriter(VideoCommon::Nx2WriterStats::pending);
             }
         }
         break;
@@ -3013,13 +3021,14 @@ void KeplerCompute::FrontInlineQmd(VideoCommon::GpuSplit& split, const FrontStat
     }
     if ((fs.registers[0xa7] & (1U << 24)) != 0 || (fs.registers[0xcc] & (1U << 12)) == 0) {
         auto& view = GetFrontQmd();
+        VideoCommon::Nx2WriterStats::pending = {VideoCommon::Nx2WriterStats::Why::Unvalued, 0};
         const bool placed = view.Signal(
             split, FrontQmdMemory{memory_manager}, address, 3, &qmd,
             [&](const NativeQmdScheduler::Descriptor& launched) {
                 return PlaceNativeQmdWrites(split, view, memory_manager, launched);
             });
         if (!placed) {
-            split.NoteWriter();
+            split.NoteWriter(VideoCommon::Nx2WriterStats::pending);
         }
     }
 }

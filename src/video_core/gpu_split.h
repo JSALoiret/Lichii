@@ -25,6 +25,7 @@
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_lend_stats.h"
 #include "video_core/nx2_render_follower.h"
+#include "video_core/nx2_writer_stats.h"
 #include "video_core/page_filter.h"
 
 namespace Core {
@@ -1363,8 +1364,10 @@ public:
     }
 
     /// Compute or copy work was just sent: what can write GPU-written command lists.
-    void NoteWriter() {
+    void NoteWriter(Nx2WriterStats::Tag tag = {Nx2WriterStats::Why::Other, 0}) {
         last_writer_position = write_position;
+        last_writer_tag = tag;
+        Nx2WriterStats::Note(tag);
     }
     /// Placed compute SSBO or copy destination range: avoids stalling unrelated command lists.
     void NotePlacedWriter(DAddr device_begin, u64 size);
@@ -1384,6 +1387,7 @@ public:
     void NoteSync(u64 queued_release = 0) {
         last_sync_position = write_position;
         synced_writer_position = last_writer_position;
+        synced_writer_tag = last_writer_tag;
         queued_sync_release = queued_release;
     }
     /// Waits until the back executed the work sent before the last NoteSync. Returns whether any
@@ -1832,6 +1836,8 @@ private:
     // front miss the cache on almost every ring write (found by SerkiGohan).
     alignas(128) u64 write_position{};
     u64 last_writer_position{};
+    Nx2WriterStats::Tag last_writer_tag{};
+    Nx2WriterStats::Tag synced_writer_tag{};
     u64 last_sync_position{};
     u64 synced_writer_position{};
     u64 queued_sync_release{}; ///< NoteSync: the queued release that met the last acquire
