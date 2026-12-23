@@ -18,8 +18,8 @@
 
 namespace VideoCommon::Nx2ComputeWrites {
 
-static constexpr size_t MaxWrittenSsbos = 32;
-static constexpr size_t MaxNullPointerSlots = 8;
+static constexpr size_t MaxWrittenSsbos = 64;
+static constexpr size_t MaxNullPointerSlots = 64;
 static constexpr size_t TableSets = 2048;
 static constexpr size_t TableWays = 2;
 
@@ -220,6 +220,7 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
     slot.seq.store(seq + 2, std::memory_order_release);
 }
 
+/// Fills only what a launch needs (not the addresses and generation).
 [[nodiscard]] inline bool Lookup(u64 address_space, u64 code_addr, Schema& out) noexcept {
     const u64 gen = Generation();
     const auto& set = GetTable().sets[SetIndex(address_space, code_addr)];
@@ -229,14 +230,23 @@ inline void Publish(u64 epoch, u64 address_space, u64 code_addr, u64 device_addr
         if ((seq0 & 1U) != 0) {
             continue;
         }
-        const Schema copy = slot.data;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (slot.seq.load(std::memory_order_relaxed) != seq0) {
+        const Schema& data = slot.data;
+        if (data.generation != gen || data.address_space != address_space ||
+            data.code_addr != code_addr) {
             continue;
         }
-        if (copy.generation == gen && copy.address_space == address_space &&
-            copy.code_addr == code_addr) {
-            out = copy;
+        // Only the used slots: a schema holds up to 64 of each and most shaders a few
+        out.placeable = data.placeable;
+        out.why = data.why;
+        out.count = data.count;
+        out.null_count = data.null_count;
+        std::copy_n(data.slots.begin(), (std::min<size_t>)(out.count, MaxWrittenSsbos),
+                    out.slots.begin());
+        std::copy_n(data.null_slots.begin(),
+                    (std::min<size_t>)(out.null_count, MaxNullPointerSlots),
+                    out.null_slots.begin());
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) == seq0) {
             return true;
         }
     }

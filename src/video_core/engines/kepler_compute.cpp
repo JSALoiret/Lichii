@@ -2737,7 +2737,7 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         VideoCommon::Nx2WriterStats::pending = {why, code_addr};
         return false;
     };
-    VideoCommon::Nx2ComputeWrites::Schema schema;
+    static thread_local VideoCommon::Nx2ComputeWrites::Schema schema;
     if (!VideoCommon::Nx2ComputeWrites::Lookup(memory_manager.GetID(), code_addr, schema)) {
         return unplaced(Why::ColdShader);
     }
@@ -2793,11 +2793,15 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
             }
             const GPUVAddr address = (descriptor & 0x00001fffffffffffULL) << 4;
             const u64 size = ((descriptor >> 45) & 0x3ffffULL) << 4;
-            if (address != 0 && size != 0) {
-                const GPUVAddr begin = address & ~GPUVAddr{0xff};
-                split.NotePlacedWriter(memory_manager, begin,
-                                       ((address + size + 0xff) & ~GPUVAddr{0xff}) - begin);
+            if (address == 0) {
+                continue;
             }
+            const GPUVAddr begin = address & ~GPUVAddr{0xff};
+            if (size == 0 || size > memory_manager.GetMemoryLayoutSize(begin)) {
+                return unplaced(Why::Descriptors); // The binding doesn't use this size
+            }
+            split.NotePlacedWriter(memory_manager, begin,
+                                   ((address + size + 0xff) & ~GPUVAddr{0xff}) - begin);
             continue;
         }
         if (slot.indirect_offset != ~0U) {
