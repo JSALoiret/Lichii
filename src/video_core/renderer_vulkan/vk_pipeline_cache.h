@@ -252,6 +252,14 @@ public:
     /// key_unchanged: no register the key reads changed since this cache's last lookup, which
     /// the caller made (EDEN_NX2_RENDER_UNLEND_FAST_DELTA).
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipeline(bool key_unchanged = false);
+
+    /// LICHII_OCCL_FLAG (lichii_occl_flag.h; right after the draw's pipeline is known): for a
+    /// counted draw that writes no colour and whose pixel program can change nothing,
+    /// `pipeline`'s flag variant once made and built; else `pipeline`. A flag variant passed in
+    /// is first turned back into its own pipeline.
+    [[nodiscard]] GraphicsPipeline* OcclFlagPipeline(GraphicsPipeline* pipeline,
+                                                     const Tegra::Engines::Maxwell3D::Regs& regs,
+                                                     bool allow_make);
     [[nodiscard]] u64 GraphicsLookups() const noexcept {
         return graphics_lookups;
     }
@@ -313,6 +321,11 @@ private:
     /// The translation of a SamplesRectTextures pipeline for the textures bound now, made when
     /// there is none. Null when its build is pending and the draw is skipped.
     [[nodiscard]] GraphicsPipeline* PipelineForRectTextures(GraphicsPipeline* pipeline);
+
+    /// LICHII_OCCL_FLAG: full's flag variant, translated now (one a frame) from the draw's
+    /// environments; null when not available yet.
+    GraphicsPipeline* FindOrMakeOcclFlag(GraphicsPipeline& full);
+    u64 occl_made_frame{~u64{0}};
 
     [[nodiscard]] bool SkipPendingMeshDraw() const;
 
@@ -585,6 +598,11 @@ private:
 
     std::filesystem::path vulkan_pipeline_cache_filename;
     vk::PipelineCache vulkan_pipeline_cache;
+    /// LICHII_OCCL_FLAG's pipeline variants build into this session-only cache: in the persistent
+    /// one they marked a multi-gigabyte Intel cache changed, and its rewrite at exit took longer
+    /// than the frontend waits for the emulation thread.
+    vk::PipelineCache occl_flag_pipeline_cache;
+    std::once_flag occl_flag_pipeline_cache_once;
     size_t pipelines_since_flush{};
     std::chrono::steady_clock::time_point last_flush{};
     std::atomic<size_t> last_cache_size{};

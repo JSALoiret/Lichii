@@ -774,6 +774,8 @@ private:
     /// Whether the draw TakeReusableDraw took still holds once the caches are locked (serial and
     /// map_serial as read then), and the images it samples need no preparing.
     bool DeltaStillHolds(u64 serial, u64 map_serial);
+    /// CounterEnable for a draw, with LICHII_OCCL_FLAG's flag slot when it has a flag pipeline.
+    void CounterEnableForDraw(const GraphicsPipeline& pipeline);
     void NoteResolvedDraw(GraphicsPipeline* pipeline, bool is_indexed, bool is_indirect, u64 serial,
                           u64 map_serial);
     void ReportFastDraws();

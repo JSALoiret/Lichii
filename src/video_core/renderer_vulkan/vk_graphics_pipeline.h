@@ -444,6 +444,25 @@ public:
         return writes_images;
     }
 
+    /// A translated stage's info (0 vertex to 4 pixel).
+    [[nodiscard]] const Shader::Info& TranslatedStage(size_t stage) const noexcept {
+        return stage_infos[stage];
+    }
+
+    /// LICHII_OCCL_FLAG (lichii_occl_flag.h): this pipeline's flag variant (the same key with
+    /// the host flag pixel program), owned here and never in the cache; on a flag variant, the
+    /// pipeline it was made from. occl_flag_state: 0 not tried, 1 made, 2 refused for good.
+    /// occl_class: 0 not classified, else OcclFlag::PipelineClass + 1.
+    std::unique_ptr<GraphicsPipeline> occl_flag;
+    GraphicsPipeline* occl_flag_parent{};
+    u8 occl_flag_state{};
+    u8 occl_class{};
+
+    /// LICHII_OCCL_FLAG: the layout the flag slot address is pushed with.
+    [[nodiscard]] VkPipelineLayout Layout() const noexcept {
+        return pipeline_layout;
+    }
+
     [[nodiscard]] bool IsBuilt() const noexcept {
         if (built_cached) {
             return true;

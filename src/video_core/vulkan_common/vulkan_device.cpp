@@ -72,6 +72,15 @@ bool MergeBarriers() {
 } // namespace VideoCommon::LichiiTune
 
 namespace Vulkan {
+namespace {
+/// LICHII_OCCL_FLAG (lichii_occl_flag.h): keep the buffer device address feature for the flag
+/// pipelines.
+[[nodiscard]] bool OcclFlagWantedAtBoot() {
+    const char* value = std::getenv("LICHII_OCCL_FLAG");
+    return value != nullptr && (value[0] == '1' || value[0] == '2');
+}
+} // Anonymous namespace
+
 using namespace Common::Literals;
 namespace {
 // Matches Mesa's boolean parsing of its environment options.
@@ -978,9 +987,27 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         extensions.buffer_device_address = false;
     } else
 #endif
-    if (!extensions.descriptor_buffer) {
+    if (!extensions.descriptor_buffer && OcclFlagWantedAtBoot() &&
+        instance_version >= VK_API_VERSION_1_2 &&
+        features.buffer_device_address.bufferDeviceAddress) {
+        // LICHII_OCCL_FLAG: the flag pipelines store through buffer device addresses. As for
+        // DLSS above, the feature stays enabled while the emulator's own buffers and VMA stay
+        // as they are without descriptor buffers.
+        extensions.buffer_device_address = false;
+        occl_flag_device_address = true;
+    } else if (!extensions.descriptor_buffer) {
         RemoveExtensionFeature(extensions.buffer_device_address, features.buffer_device_address,
                                VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+    }
+    if (OcclFlagWantedAtBoot()) {
+        // On a Vulkan 1.2+ device the feature is core: extensions.buffer_device_address is only
+        // set for the extension, so the feature bit (kept with descriptor buffers or above) says.
+        occl_flag_device_address =
+            occl_flag_device_address ||
+            (instance_version >= VK_API_VERSION_1_2 &&
+             features.buffer_device_address.bufferDeviceAddress != 0);
+        LOG_INFO(Render_Vulkan, "LICHII_OCCL_FLAG: buffer device address {}",
+                 occl_flag_device_address ? "enabled for the flag area" : "not available");
     }
 
     // The float16 workarounds above keep shaders from doing float16 arithmetic. Cooperative

@@ -27,6 +27,7 @@
 #include <fmt/format.h>
 
 #include "video_core/renderer_vulkan/draw_params.h"
+#include "video_core/lichii_occl_flag.h"
 #include "video_core/lichii_tune.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
@@ -1019,6 +1020,39 @@ bool RasterizerVulkan::DeltaStillHolds(u64 serial, u64 map_serial) {
     return true;
 }
 
+void RasterizerVulkan::CounterEnableForDraw(const GraphicsPipeline& pipeline) {
+    namespace OcclFlag = VideoCommon::OcclFlag;
+    const bool counting = maxwell3d->regs.zpass_pixel_count_enable != 0;
+    // LICHII_OCCL_FLAG=1: a flag draw opens (or keeps) a slot with no host query. A flag slot
+    // reports 4096 when any sample passed, not the count: only for Ocarina of Time, whose
+    // occlusion tests ask "any sample" (Fritchii 4343da0461).
+    const bool flag_draw = pipeline.occl_flag_parent != nullptr;
+    if (flag_draw && OcclFlag::Mode() == OcclFlag::On &&
+        Settings::GetCurrentProgramID() == 0x0400486024DEC000ULL) {
+        query_cache_runtime.SetNextFlagDraw(true);
+    }
+    query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, counting);
+    query_cache_runtime.SetNextFlagDraw(false);
+    if (OcclFlag::Mode() == OcclFlag::Off) {
+        return;
+    }
+    const auto census = std::exchange(OcclFlag::t_census, OcclFlag::Census::Unknown);
+    if (flag_draw) {
+        // The flag variant stores into the open query's slot (push constant bytes 40 to 47,
+        // unused otherwise).
+        const u64 address = query_cache_runtime.OcclFlagAddress();
+        scheduler.Record([layout = pipeline.Layout(), address](vk::CommandBuffer cmdbuf) {
+            cmdbuf.PushConstants(layout, VK_SHADER_STAGE_ALL_GRAPHICS, 40, sizeof(address),
+                                 &address);
+        });
+        OcclFlag::Add(OcclFlag::g_stats.flag_draws);
+    } else if (counting) {
+        query_cache_runtime.NoteOtherCountedDraw(OcclFlag::Blocks(census));
+        OcclFlag::Add(OcclFlag::g_stats.other_counted);
+        OcclFlag::Add(OcclFlag::g_stats.census[static_cast<size_t>(census)]);
+    }
+}
+
 void RasterizerVulkan::NoteResolvedDraw(GraphicsPipeline* pipeline, bool is_indexed,
                                         bool is_indirect, u64 serial, u64 map_serial) {
     const auto& draw_state = maxwell3d->draw_manager.draw_state;
@@ -1460,13 +1494,29 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                         regs.rt[0].Address(), regs.rt[0].width, regs.rt[0].height);
         }
     };
-    GraphicsPipeline* const delta_pipeline =
-        fast_draw_on ? TakeReusableDraw(is_indexed, is_indirect) : nullptr;
+    // LICHII_OCCL_FLAG (lichii_occl_flag.h): an occlusion test draw (counting) always takes the
+    // full path, where it may draw with its pipeline's flag variant; a flag variant never
+    // carries over to the delta path of the next draw.
+    const bool occl_flag_on = VideoCommon::OcclFlag::Mode() != VideoCommon::OcclFlag::Off &&
+                              query_cache_runtime.OcclFlagReady();
+    GraphicsPipeline* const delta_pipeline = [&]() -> GraphicsPipeline* {
+        GraphicsPipeline* const taken =
+            fast_draw_on ? TakeReusableDraw(is_indexed, is_indirect) : nullptr;
+        if (taken != nullptr && occl_flag_on &&
+            (taken->occl_flag_parent != nullptr ||
+             maxwell3d->regs.zpass_pixel_count_enable != 0)) {
+            return nullptr;
+        }
+        return taken;
+    }();
     // EDEN_NX2_FAST_DRAW_VERIFY: resolve in full and compare with what the delta path keeps.
     GraphicsPipeline* const verify_pipeline = fast_draw_verify ? delta_pipeline : nullptr;
+    VideoCommon::OcclFlag::t_census = VideoCommon::OcclFlag::Census::Unknown;
     GraphicsPipeline* const pipeline{delta_pipeline && !verify_pipeline ? delta_pipeline : [&] {
         Profile::Scope scope{Profile::Zone::PipelineLookup};
-        return pipeline_cache.CurrentGraphicsPipeline();
+        GraphicsPipeline* const looked_up = pipeline_cache.CurrentGraphicsPipeline();
+        return occl_flag_on ? pipeline_cache.OcclFlagPipeline(looked_up, maxwell3d->regs, true)
+                            : looked_up;
     }()};
     if (!pipeline) {
         report_failure("no pipeline");
@@ -1704,8 +1754,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         const DrawParams params =
             MakeDrawParams(maxwell3d->draw_manager.draw_state, *direct_instances, is_indexed);
         // The query cache stays on the back: its begin lands before the packet's bindings.
-        query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64,
-                                  maxwell3d->regs.zpass_pixel_count_enable);
+        CounterEnableForDraw(*pipeline);
         pending_render.emplace(
             RenderDraw{&scheduler, pipeline, std::move(*prepared), std::move(dynamic), params});
     } else {
@@ -1720,8 +1769,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
 
         query_cache.NotifySegment(true);
         HandleTransformFeedback();
-        query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64,
-                                  maxwell3d->regs.zpass_pixel_count_enable);
+        CounterEnableForDraw(*pipeline);
         if (BufferArena::ChecksVertexReads() && !mesh_draw) {
             pipeline->CheckVertexReads();
         }
@@ -2495,6 +2543,9 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
     query_cache.NotifySegment(true);
     query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64,
                               view.regs.zpass_pixel_count_enable);
+    if (view.regs.zpass_pixel_count_enable != 0) {
+        query_cache_runtime.NoteOtherCountedDraw(); // LICHII_OCCL_FLAG: not a flag draw
+    }
     {
         Profile::Scope scope{Profile::Zone::DrawRecord};
         const auto& hashes = pipeline.ShaderHashes();
@@ -3094,6 +3145,9 @@ void RasterizerVulkan::DrawTexture() {
 
     query_cache.NotifySegment(true);
     query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, maxwell3d->regs.zpass_pixel_count_enable);
+    if (maxwell3d->regs.zpass_pixel_count_enable != 0) {
+        query_cache_runtime.NoteOtherCountedDraw(); // LICHII_OCCL_FLAG: not a flag draw
+    }
     const auto& draw_texture_state = maxwell3d->draw_manager.draw_texture_state;
     const auto& sampler = texture_cache.GetSampler(draw_texture_state.src_sampler, false);
     const auto& texture = texture_cache.GetImageView(draw_texture_state.src_texture);
@@ -3559,6 +3613,9 @@ void RasterizerVulkan::ClearFramebuffer(Maxwell& regs, u32 layer_count,
     // would begin it outside the pass and end it inside the next draw's pass.
     query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64,
                               !can_defer_clear && regs.zpass_pixel_count_enable);
+    if (regs.zpass_pixel_count_enable != 0) {
+        query_cache_runtime.NoteOtherCountedDraw(); // LICHII_OCCL_FLAG: not a flag draw
+    }
     UpdateViewportsState(regs);
 
     // The framebuffer packs its views, but the subpass lists colour attachments by guest slot, with

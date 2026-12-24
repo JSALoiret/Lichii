@@ -770,6 +770,12 @@ FN_MAX_LIMIT_LIST
         return extensions.buffer_device_address;
     }
 
+    /// LICHII_OCCL_FLAG (lichii_occl_flag.h): shaders can store through buffer device addresses,
+    /// whether or not the emulator's own buffers have one.
+    bool IsOcclFlagDeviceAddressEnabled() const {
+        return occl_flag_device_address;
+    }
+
     /// Returns true if formatless image load is supported. EDEN_NX2_NO_FORMATLESS_READS=1 turns it
     /// off, so the path of devices without it (Kepler) runs anywhere, lavapipe included.
     bool IsFormatlessImageLoadSupported() const {
@@ -1704,6 +1710,7 @@ private:
     bool is_blit_depth24_stencil8_supported{}; ///< Support for blitting from and to D24S8.
     bool is_blit_depth32_stencil8_supported{}; ///< Support for blitting from and to D32S8.
     bool is_warp_potentially_bigger{};         ///< Host warp size can be bigger than guest.
+    bool occl_flag_device_address{}; ///< IsOcclFlagDeviceAddressEnabled
     bool float16_math{};                       ///< Shaders may do float16 arithmetic.
     bool cooperative_hmma_16x8x16{};           ///< HMMA runs on the guest's matrix shape.
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.

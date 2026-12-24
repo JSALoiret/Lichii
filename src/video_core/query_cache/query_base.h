@@ -64,6 +64,7 @@ public:
     u32 size_banks{};
     size_t start_slot{};
     size_t size_slots{};
+    u32 flag_epoch{}; ///< LICHII_OCCL_FLAG: the banks' flag epochs when the report was made.
 };
 
 } // namespace VideoCommon

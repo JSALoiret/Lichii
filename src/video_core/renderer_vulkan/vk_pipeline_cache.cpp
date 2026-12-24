@@ -46,6 +46,8 @@
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "video_core/host_shaders/vulkan_occl_flag_frag_spv.h"
+#include "video_core/lichii_occl_flag.h"
 #include "video_core/nx2_compute_writes.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/ir_opt/passes.h"
@@ -3127,6 +3129,159 @@ void LogSkippedPipelineLookup(bool mesh) {
 }
 } // Anonymous namespace
 
+// LICHII_OCCL_FLAG: set on the thread making a flag variant, for CreateGraphicsPipeline (no
+// libraries, no pipeline binaries, the host flag program in place of the pixel program's).
+thread_local bool t_occl_flag_build{};
+
+namespace {
+/// LICHII_OCCL_FLAG: why `pipeline`'s pixel program must stay for a draw that writes no colour
+/// (Lean: it cannot change depth, stencil, the counted samples or memory). Fixed per pipeline.
+VideoCommon::OcclFlag::PipelineClass ClassifyOcclPipeline(const GraphicsPipeline& pipeline) {
+    using VideoCommon::OcclFlag::PipelineClass;
+    const GraphicsPipelineCacheKey& key = pipeline.Key();
+    const Shader::Info* const pixel = &pipeline.TranslatedStage(Maxwell::MaxShaderStage - 1);
+    if (key.unique_hashes[5] == 0) {
+        return PipelineClass::NoPixel;
+    }
+    if (pipeline.IsEmulatedMesh() || pipeline.IsMeshPipeline()) {
+        return PipelineClass::Mesh;
+    }
+    // The alpha test is emulated in the pixel program; dual source blending names its second
+    // output.
+    if (key.state.alpha_test_func.Value() !=
+            FixedPipelineState::PackComparisonOp(Maxwell::ComparisonOp::Always_GL) ||
+        key.state.attachment0_dual_source_blend != 0) {
+        return PipelineClass::KeyState;
+    }
+    if (pixel->uses_demote_to_helper_invocation) {
+        return PipelineClass::Discards;
+    }
+    if (pixel->stores_frag_depth || pixel->stores_sample_mask) {
+        return PipelineClass::DepthOrMask;
+    }
+    const bool writes_storage = std::ranges::any_of(
+        pixel->storage_buffers_descriptors, [](const auto& desc) { return desc.is_written; });
+    const bool writes_images =
+        std::ranges::any_of(pixel->image_descriptors,
+                            [](const auto& desc) { return desc.is_written; }) ||
+        std::ranges::any_of(pixel->image_buffer_descriptors,
+                            [](const auto& desc) { return desc.is_written; });
+    const bool atomics =
+        pixel->uses_global_increment || pixel->uses_global_decrement ||
+        pixel->uses_shared_increment || pixel->uses_shared_decrement ||
+        pixel->uses_atomic_f32_add || pixel->uses_atomic_f16x2_add ||
+        pixel->uses_atomic_f16x2_min || pixel->uses_atomic_f16x2_max ||
+        pixel->uses_atomic_f32x2_add || pixel->uses_atomic_f32x2_min ||
+        pixel->uses_atomic_f32x2_max || pixel->uses_atomic_s32_min || pixel->uses_atomic_s32_max ||
+        pixel->uses_int64_bit_atomics || pixel->uses_atomic_image_u32;
+    if (writes_storage || writes_images || atomics || pixel->stores_global_memory ||
+        pixel->uses_typeless_image_writes) {
+        return PipelineClass::Stores;
+    }
+    return PipelineClass::Lean;
+}
+} // Anonymous namespace
+
+GraphicsPipeline* PipelineCache::OcclFlagPipeline(GraphicsPipeline* pipeline, const Maxwell& regs,
+                                                  bool allow_make) {
+    namespace OcclFlag = VideoCommon::OcclFlag;
+    using OcclFlag::Census;
+    using OcclFlag::PipelineClass;
+    if (pipeline == nullptr) {
+        return pipeline;
+    }
+    if (pipeline->occl_flag_parent != nullptr) {
+        pipeline = pipeline->occl_flag_parent; // a kept flag variant: decide again
+    }
+    OcclFlag::t_census = Census::Unknown;
+    if (OcclFlag::Mode() == OcclFlag::Off || !device.IsOcclFlagDeviceAddressEnabled()) {
+        return pipeline;
+    }
+    OcclFlag::Stats& stats = OcclFlag::g_stats;
+    OcclFlag::MaybeLog();
+    const OcclFlag::RegsVerdict verdict = OcclFlag::ClassifyRegs(regs);
+    if (!verdict.counting) {
+        return pipeline;
+    }
+    if (verdict.refused || !verdict.colour_off) {
+        OcclFlag::t_census = verdict.refused ? Census::RegsRefused : Census::ColourOn;
+        OcclFlag::Add(stats.refused_regs);
+        return pipeline;
+    }
+    if (pipeline->occl_class == 0) {
+        pipeline->occl_class =
+            static_cast<u8>(static_cast<u8>(ClassifyOcclPipeline(*pipeline)) + 1);
+    }
+    const auto pipeline_class = static_cast<PipelineClass>(pipeline->occl_class - 1);
+    if (pipeline_class != PipelineClass::Lean || pipeline->occl_flag_state == 2) {
+        OcclFlag::t_census = pipeline->occl_flag_state == 2 ? Census::Failed : Census::OffNotLean;
+        OcclFlag::Add(stats.not_lean);
+        return pipeline;
+    }
+    OcclFlag::t_census = Census::NotReady;
+    GraphicsPipeline* flag = pipeline->occl_flag.get();
+    if (flag == nullptr && !allow_make) {
+        OcclFlag::Add(stats.not_ready);
+        return pipeline;
+    }
+    if (flag == nullptr) {
+        flag = FindOrMakeOcclFlag(*pipeline);
+        if (flag == nullptr) {
+            OcclFlag::Add(stats.not_ready);
+            return pipeline;
+        }
+    }
+    if (flag->Failed()) [[unlikely]] {
+        OcclFlag::t_census = Census::Failed;
+        OcclFlag::Add(stats.failed);
+        pipeline->occl_flag_state = 2;
+        return pipeline;
+    }
+    if (!flag->IsBuilt()) {
+        OcclFlag::Add(stats.not_ready);
+        return pipeline;
+    }
+    OcclFlag::t_census = Census::Flag;
+    flag->MarkUsed(frame_count);
+    return flag;
+}
+
+GraphicsPipeline* PipelineCache::FindOrMakeOcclFlag(GraphicsPipeline& full) {
+    namespace OcclFlag = VideoCommon::OcclFlag;
+    // The environments come from the registers of this draw: only while the current key names
+    // full's programs. One translation a frame.
+    if (graphics_key.unique_hashes != full.Key().unique_hashes || occl_made_frame == frame_count) {
+        return nullptr;
+    }
+    occl_made_frame = frame_count;
+    std::unique_ptr<GraphicsPipeline> made;
+    try {
+        GraphicsEnvironments environments;
+        GetGraphicsEnvironments(environments, full.Key().unique_hashes);
+        main_pools.ReleaseContents();
+        t_occl_flag_build = true;
+        SCOPE_EXIT {
+            t_occl_flag_build = false;
+        };
+        made = CreateGraphicsPipeline(main_pools, full.Key(), environments.Span(), nullptr, true,
+                                      nullptr, nullptr);
+    } catch (const std::exception& exception) {
+        LOG_ERROR(Render_Vulkan, "LICHII_OCCL_FLAG: pipeline {:016x}: {}", full.Key().Hash(),
+                  exception.what());
+        made.reset();
+    }
+    if (!made) {
+        OcclFlag::Add(OcclFlag::g_stats.failed);
+        full.occl_flag_state = 2;
+        return nullptr;
+    }
+    OcclFlag::Add(OcclFlag::g_stats.made);
+    made->occl_flag_parent = &full;
+    full.occl_flag = std::move(made);
+    full.occl_flag_state = 1;
+    return full.occl_flag.get();
+}
+
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     namespace StutterTrace = VideoCommon::StutterTrace;
     const auto bind_pipeline = [this](GraphicsPipeline* pipeline) noexcept -> GraphicsPipeline* {
@@ -4447,12 +4602,30 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             mapped_pointers[index] = envs[mapped_env++]->MappedStoragePointerKeys();
         }
     }
+    if (t_occl_flag_build) {
+        // The guest pixel program was translated for its infos, which the variant keeps.
+        // FindOrMakeOcclFlag passes no emit pools: nothing is deferred.
+        ASSERT(!defer_emission);
+        stage_spirv[Maxwell::MaxShaderStage - 1].assign(std::begin(VULKAN_OCCL_FLAG_FRAG_SPV),
+                                                        std::end(VULKAN_OCCL_FLAG_FRAG_SPV));
+        std::call_once(occl_flag_pipeline_cache_once, [this] {
+            occl_flag_pipeline_cache = device.GetLogical().CreatePipelineCache({
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .initialDataSize = 0,
+                .pInitialData = nullptr,
+            });
+        });
+    }
     auto pipeline = std::make_unique<GraphicsPipeline>(
-        scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(),
+        scheduler, buffer_cache, texture_cache,
+        t_occl_flag_build ? occl_flag_pipeline_cache : vulkan_pipeline_cache,
+        t_occl_flag_build ? nullptr : pipeline_binaries.get(),
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
         BuildQueue(build_in_parallel, defer_emission ? deferred_ir_bytes : 0),
-        fragment_library_workers.get(),
-        fragment_library_workers ? &graphics_libraries : nullptr, statistics, render_pass_cache,
+        t_occl_flag_build ? nullptr : fragment_library_workers.get(),
+        fragment_library_workers && !t_occl_flag_build ? &graphics_libraries : nullptr, statistics, render_pass_cache,
         key, std::move(stage_spirv),
         infos, std::move(emit_stages),
         std::move(mesh_emulation));
