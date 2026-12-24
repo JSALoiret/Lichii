@@ -143,21 +143,27 @@ VkAccessFlags ExactAccess(VkPipelineStageFlags stages, VkAccessFlags access) {
            ((access & VK_ACCESS_MEMORY_WRITE_BIT) != 0 ? writes : 0);
 }
 
-/// One kind of barrier: its stages, its accesses, and whether it changes an image layout.
+/// One kind of barrier: its stages, its accesses, whether it changes an image layout, its site.
 struct BarrierKind {
     VkPipelineStageFlags src;
     VkPipelineStageFlags dst;
     VkAccessFlags src_access;
     VkAccessFlags dst_access;
     u32 parts; ///< 1 memory, 2 buffer, 4 image kept in its layout, 8 image changing layout
+    u32 line;
+    std::string_view file;
 
     auto operator<=>(const BarrierKind&) const = default;
 
     [[nodiscard]] u32 Hash() const {
         u64 hash = 0xcbf29ce484222325ULL;
-        for (const u32 word : {src, dst, src_access, dst_access, parts}) {
+        for (const u32 word : {src, dst, src_access, dst_access, parts, line}) {
             hash = (hash ^ word) * 0x100000001b3ULL;
             hash ^= hash >> 29;
+        }
+        // Not the path before the name, which depends on where the build is.
+        for (const char c : file) {
+            hash = (hash ^ static_cast<u8>(c)) * 0x100000001b3ULL;
         }
         const u32 kind = static_cast<u32>(hash ^ (hash >> 32));
         return kind == 0 ? 1 : kind;
@@ -183,11 +189,12 @@ void LogBarrier(const BarrierKind& kind) {
     }
     std::ranges::sort(sorted, std::greater{});
     LOG_INFO(Render_Vulkan, "Barriers: {} of {} kinds in 2 s", total, counts.size());
-    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 40); ++i) {
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 60); ++i) {
         const auto& [count, key] = sorted[i];
         LOG_INFO(Render_Vulkan,
-                 "Barrier {:08x}: {} stages {:x} -> {:x}, accesses {:x} -> {:x}, parts {:x}",
-                 key.Hash(), count, key.src, key.dst, key.src_access, key.dst_access, key.parts);
+                 "Barrier {:08x}: {} stages {:x} -> {:x}, accesses {:x} -> {:x}, parts {:x} {}:{}",
+                 key.Hash(), count, key.src, key.dst, key.src_access, key.dst_access, key.parts,
+                 key.file, key.line);
     }
     counts.clear();
     total = 0;
@@ -498,7 +505,15 @@ bool BarrierTune::Apply(VkPipelineStageFlags src, VkPipelineStageFlags dst,
         return true;
     }
     const BarrierTuneOptions& options = TuneOptions();
-    BarrierKind kind{.src = src, .dst = dst, .src_access = 0, .dst_access = 0, .parts = 0};
+    std::string_view file{where.file_name()};
+    file.remove_prefix(file.find_last_of("/\\") + 1); // npos + 1 is 0
+    BarrierKind kind{.src = src,
+                     .dst = dst,
+                     .src_access = 0,
+                     .dst_access = 0,
+                     .parts = 0,
+                     .line = where.line(),
+                     .file = file};
     const auto note = [&kind](const auto& barrier, u32 part) {
         kind.src_access |= barrier.srcAccessMask;
         kind.dst_access |= barrier.dstAccessMask;

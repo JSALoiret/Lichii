@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -1416,6 +1417,8 @@ struct BarrierTune {
 
     /// Set by any LICHII_BARRIER_* variable
     static const bool enabled;
+    /// Where the barrier being recorded on this thread comes from
+    static inline thread_local std::source_location where{};
 
     std::array<VkMemoryBarrier, MaxBarriers> memory;
     std::array<VkBufferMemoryBarrier, MaxBarriers> buffers;
@@ -1602,7 +1605,11 @@ public:
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
                          Span<VkBufferMemoryBarrier> buffer_barriers,
-                         Span<VkImageMemoryBarrier> image_barriers) const noexcept {
+                         Span<VkImageMemoryBarrier> image_barriers,
+                         std::source_location where = std::source_location::current()) const noexcept {
+        if (BarrierTune::enabled) [[unlikely]] {
+            BarrierTune::where = where;
+        }
         BarrierBatch::requested.fetch_add(1, std::memory_order_relaxed);
         if (!BarrierBatch::enabled.load(std::memory_order_relaxed)) {
             // Held ones, if it was just turned off (LichiiTune), come first.
@@ -1660,26 +1667,34 @@ public:
     }
 
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
-                         VkDependencyFlags dependency_flags = 0) const noexcept {
-        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, {}, {}, {});
+                         VkDependencyFlags dependency_flags = 0,
+                         std::source_location where = std::source_location::current()) const noexcept {
+        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, {}, {}, {},
+                        where);
     }
 
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags,
-                         const VkMemoryBarrier& memory_barrier) const noexcept {
-        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, memory_barrier, {}, {});
+                         const VkMemoryBarrier& memory_barrier,
+                         std::source_location where = std::source_location::current()) const noexcept {
+        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, memory_barrier, {}, {},
+                        where);
     }
 
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags,
-                         const VkBufferMemoryBarrier& buffer_barrier) const noexcept {
-        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, {}, buffer_barrier, {});
+                         const VkBufferMemoryBarrier& buffer_barrier,
+                         std::source_location where = std::source_location::current()) const noexcept {
+        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, {}, buffer_barrier, {},
+                        where);
     }
 
     void PipelineBarrier(VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
                          VkDependencyFlags dependency_flags,
-                         const VkImageMemoryBarrier& image_barrier) const noexcept {
-        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, {}, {}, image_barrier);
+                         const VkImageMemoryBarrier& image_barrier,
+                         std::source_location where = std::source_location::current()) const noexcept {
+        PipelineBarrier(src_stage_mask, dst_stage_mask, dependency_flags, {}, {}, image_barrier,
+                        where);
     }
 
     void BindDescriptorBuffersEXT(Span<VkDescriptorBufferBindingInfoEXT> bindings) const noexcept {
