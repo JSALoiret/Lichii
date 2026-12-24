@@ -79,7 +79,7 @@ static_assert(Placeholder(0, 0) != 0 && (Placeholder(0, 1) & 0xFFFF) != 0 &&
 /// first group, which the macro only moves to the vertex buffer registers. The value the front
 /// carries for the count of draw word `index`: the draw takes it indirectly from the copy of the
 /// list made after its writer. No real draw has this many groups.
-inline constexpr u32 DrawWordCount = 4096;
+inline constexpr u32 DrawWordCount = 65536;
 inline constexpr u32 DrawWordMagic = 0xF1AC0000U;
 [[nodiscard]] constexpr u32 DrawWord(u32 index) {
     return DrawWordMagic | index;

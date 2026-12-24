@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <deque>
 #include <atomic>
 #include <optional>
 #include <source_location>
@@ -135,7 +136,8 @@ public:
     void NoteGpuWrittenCommandListSynced(DAddr page) override;
     void FlushGpuWrittenCommandListPages(std::span<const DAddr> pages) override;
     bool Nx2ListSlotsSupported() const override;
-    std::optional<u32> Nx2TakeDrawWord(DAddr addr) override;
+    std::optional<u32> Nx2TakeDrawWord(
+        DAddr addr, std::optional<std::pair<u32, u32>> expected) override;
     std::optional<u32> Nx2AcquireListSlot() override;
     void Nx2ReleaseListSlot(u32 slot) override;
     void Nx2SnapshotListWords(DAddr device_addr, u32 count, u32 slot) override;
@@ -634,7 +636,18 @@ private:
     struct DrawWordPlace {
         VkBuffer buffer;
         VkDeviceSize offset;
+        std::optional<std::pair<u32, u32>> expected; ///< mesh_check: the words the front read
     };
+    /// mesh_check: compares the counts of the draws the host GPU is done with.
+    void CheckDrawWords();
+    struct DrawWordCheck {
+        u32 index;
+        u32 count;
+        u32 first;
+        u64 tick;
+    };
+    std::deque<DrawWordCheck> draw_word_checks;
+    vk::Buffer draw_word_readback;
     std::array<DrawWordPlace, Tegra::Nx2ListIndirect::DrawWordCount> draw_words{};
     u32 next_draw_word{};
     vk::Buffer draw_word_args; ///< VkDrawMeshTasksIndirectCommandEXT every 16 bytes, by draw word

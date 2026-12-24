@@ -306,7 +306,8 @@ public:
     /// Takes the two GPU-written words of a task/mesh draw at `device_addr`, whose copy the host
     /// GPU is still making, as a draw word (Nx2ListIndirect::DrawWord): the draw reads its group
     /// count from the copy. Fills command_headers.
-    bool TakeDrawWords(DAddr device_addr, u32 count);
+    /// `known`: command_headers holds the words already, the draw is only to be checked.
+    bool TakeDrawWords(DAddr device_addr, u32 count, bool known);
     /// Brings command list words the GPU wrote (still only in host buffers) to guest memory.
     bool FlushGpuWrittenCommands(GPUVAddr address, size_t size);
     /// A safe read of a command list on the split's front: the GPU-written list tracking follows

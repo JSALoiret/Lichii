@@ -1598,7 +1598,10 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
                 past_sync = true;
                 where = rasterizer->ReadGpuWrittenCommandList(*device, part, true, pending_tick);
             }
-            if (where == GpuWrittenList::Pending && TakeDrawWords(*device, count)) {
+            const bool check_draws =
+                VideoCommon::LichiiTune::mesh_check.load(std::memory_order_relaxed);
+            if (where == (check_draws ? GpuWrittenList::Copied : GpuWrittenList::Pending) &&
+                TakeDrawWords(*device, count, check_draws)) {
                 return true;
             }
             if (where == GpuWrittenList::Pending) {
@@ -1645,7 +1648,7 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
     return true;
 }
 
-bool DmaPusher::TakeDrawWords(DAddr device_addr, u32 count) {
+bool DmaPusher::TakeDrawWords(DAddr device_addr, u32 count, bool known) {
     if (!VideoCommon::LichiiTune::mesh_indirect.load(std::memory_order_relaxed) || count != 2 ||
         command_resume_offset != 0 || dma_state.method_count != count ||
         dma_state.method < MacroRegistersStart || (dma_state.method & 1) != 0 ||
@@ -1661,7 +1664,10 @@ bool DmaPusher::TakeDrawWords(DAddr device_addr, u32 count) {
     if (!engine->FrontMovesDrawWords(system, split, dma_state.method)) {
         return false;
     }
-    const std::optional<u32> word = rasterizer->Nx2TakeDrawWord(device_addr);
+    const std::optional<u32> word = rasterizer->Nx2TakeDrawWord(
+        device_addr, known ? std::optional{std::pair{command_headers[0].argument,
+                                                     command_headers[1].argument}}
+                           : std::nullopt);
     if (!word) {
         return false;
     }

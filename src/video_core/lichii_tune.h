@@ -41,6 +41,11 @@ inline std::atomic<s64> idle_us{EnvInt("LICHII_IDLE_US", 100)};
 /// does not wait for it (LICHII_MESH_INDIRECT).
 inline std::atomic<bool> mesh_indirect{EnvInt("LICHII_MESH_INDIRECT", 0) != 0};
 
+/// Checks mesh_indirect: the front waits as without it, then has the draw take its count from host
+/// GPU memory all the same, and the counts the draws used are compared with the ones it read
+/// (LICHII_MESH_CHECK). Slow.
+inline std::atomic<bool> mesh_check{EnvInt("LICHII_MESH_CHECK", 0) != 0};
+
 /// Runs the load of "Force maximum clocks" (TurboMode) when that setting is on.
 inline std::atomic<bool> turbo{true};
 

@@ -2153,7 +2153,10 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
     }
     const u64 first = is_indexed ? draw_state.index_buffer.first : draw_state.vertex_buffer.first;
     const u64 count = is_indexed ? draw_state.index_buffer.count : draw_state.vertex_buffer.count;
-    if (first + count > (u64{1} << 24)) {
+    // A draw word (Nx2ListIndirect) is no count: MakeDrawParams passes it on.
+    const bool draw_word =
+        !is_indexed && Tegra::Nx2ListIndirect::IsDrawWord(draw_state.vertex_buffer.count);
+    if (!draw_word && first + count > (u64{1} << 24)) {
         return lend(Reason::Diagnostics);
     }
     if (VideoCommon::Nx2FastDraw::Enabled() || fast_draw_on) {
@@ -2165,8 +2168,8 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
     if (!draw_state.inline_index_draw_indexes.empty()) {
         return lend(Reason::InlineIndex);
     }
-    if (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
-        draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip) {
+    if (!draw_word && (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
+                       draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip)) {
         if (is_indexed ||
             (draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip && count < 4) ||
             (count >= 4 &&
@@ -2695,7 +2698,10 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         const u64 first = is_indexed ? state.index_buffer.first : state.vertex_buffer.first;
         const u64 count = is_indexed ? state.index_buffer.count : state.vertex_buffer.count;
         constexpr u64 MaxVertices = u64{1} << 24;
-        if (first + count > MaxVertices) {
+        // A draw word (Nx2ListIndirect) is no count: the host GPU has it.
+        const bool draw_word =
+            !is_indexed && Tegra::Nx2ListIndirect::IsDrawWord(state.vertex_buffer.count);
+        if (!draw_word && first + count > MaxVertices) {
             static std::atomic<u32> skipped{};
             if (skipped.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_WARNING(HW_GPU, "Draw skipped: {} {} from {} (vertex/index count past {})",
@@ -4767,7 +4773,8 @@ bool RasterizerVulkan::Nx2ListSlotsSupported() const {
     return fits;
 }
 
-std::optional<u32> RasterizerVulkan::Nx2TakeDrawWord(DAddr addr) {
+std::optional<u32> RasterizerVulkan::Nx2TakeDrawWord(
+    DAddr addr, std::optional<std::pair<u32, u32>> expected) {
     if (!device.IsExtMeshShaderSupported() ||
         device.GetDispatchLoader().vkCmdDrawMeshTasksIndirectEXT == nullptr) {
         return std::nullopt;
@@ -4779,7 +4786,7 @@ std::optional<u32> RasterizerVulkan::Nx2TakeDrawWord(DAddr addr) {
         return std::nullopt;
     }
     const u32 index = next_draw_word++ % Tegra::Nx2ListIndirect::DrawWordCount;
-    draw_words[index] = {place->buffer, place->offset};
+    draw_words[index] = {place->buffer, place->offset, expected};
     if (static u64 taken = 0; (++taken & 0x1fff) == 1) {
         LOG_INFO(Render_Vulkan, "Task/mesh group counts left on the host GPU: {}", taken);
     }
@@ -4833,6 +4840,38 @@ void RasterizerVulkan::RecordMeshDraw(u32 groups) {
                                                       sizeof(u32)}](vk::CommandBuffer cmdbuf) {
         cmdbuf.CopyBuffer(src, dst, copy);
     });
+    if (const auto& expected = draw_words[index].expected) [[unlikely]] {
+        CheckDrawWords();
+        if (!draw_word_readback) {
+            draw_word_readback = memory_allocator.CreateBuffer(
+                VkBufferCreateInfo{
+                    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .size = Tegra::Nx2ListIndirect::DrawWordCount * sizeof(u32),
+                    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                    .queueFamilyIndexCount = 0,
+                    .pQueueFamilyIndices = nullptr,
+                },
+                MemoryUsage::Download);
+        }
+        scheduler.RecordUploadBuffer([src = *draw_word_args, dst = *draw_word_readback,
+                                      copy = VkBufferCopy{args, index * sizeof(u32), sizeof(u32)}](
+                                         vk::CommandBuffer cmdbuf) {
+            static constexpr VkMemoryBarrier COPY_BARRIER{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, COPY_BARRIER);
+            cmdbuf.CopyBuffer(src, dst, copy);
+        });
+        draw_word_checks.push_back(
+            {index, expected->first, expected->second, scheduler.CurrentTick()});
+    }
     scheduler.Record([this, buffer = *draw_word_args, args](vk::CommandBuffer cmdbuf) {
         if (scheduler.GraphicsPipelineMissing() ||
             VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
@@ -4840,6 +4879,30 @@ void RasterizerVulkan::RecordMeshDraw(u32 groups) {
         }
         cmdbuf.DrawMeshTasksIndirectEXT(buffer, args, 1, static_cast<u32>(Stride));
     });
+}
+
+void RasterizerVulkan::CheckDrawWords() {
+    static u64 checked{}, differ{}, firsts{}, zeros{}, widest{};
+    while (!draw_word_checks.empty() && scheduler.IsFree(draw_word_checks.front().tick)) {
+        const DrawWordCheck check = draw_word_checks.front();
+        draw_word_checks.pop_front();
+        u32 got{};
+        std::memcpy(&got, draw_word_readback.Mapped().data() + check.index * sizeof(u32),
+                    sizeof(got));
+        firsts += check.first != 0;
+        zeros += check.count == 0;
+        widest = (std::max<u64>)(widest, check.count);
+        if (got != check.count && ++differ <= 16) {
+            LOG_ERROR(Render_Vulkan, "Draw word {}: the host GPU has {} groups, expected {}",
+                      check.index, got, check.count);
+        }
+        if (++checked % 8192 == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "Draw words checked: {} ({} differ), first group not 0: {}, no group: {}, "
+                     "most groups {}",
+                     checked, differ, firsts, zeros, widest);
+        }
+    }
 }
 
 std::optional<u32> RasterizerVulkan::Nx2AcquireListSlot() {

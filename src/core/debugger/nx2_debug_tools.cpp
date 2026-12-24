@@ -693,6 +693,9 @@ json Tune(ToolState&, const json& params) {
     if (params.contains("mesh_indirect")) {
         mesh_indirect = params.at("mesh_indirect").get<bool>();
     }
+    if (params.contains("mesh_check")) {
+        mesh_check = params.at("mesh_check").get<bool>();
+    }
     if (params.contains("turbo")) {
         turbo = params.at("turbo").get<bool>();
     }
@@ -725,6 +728,7 @@ json Tune(ToolState&, const json& params) {
             {"valve_us", valve_us.load()},
             {"turbo", turbo.load()},
             {"mesh_indirect", mesh_indirect.load()},
+            {"mesh_check", mesh_check.load()},
             {"front_poll_us", front_poll_us.load()},
             {"idle_us", idle_us.load()},
             {"merge_barriers", MergeBarriers()}};
