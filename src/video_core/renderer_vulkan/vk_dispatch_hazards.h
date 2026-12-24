@@ -24,7 +24,13 @@ namespace Vulkan {
 /// LICHII_DISPATCH_HAZARDS=1 (with LICHII_BARRIER_EXACT=1, which notes the barrier sites): between
 /// dispatches that follow one another, waits only where one touches what an earlier one wrote, or
 /// writes what an earlier one read. LICHII_DISPATCH_HAZARDS=2 counts without leaving any out.
+/// 3: not safe, takes a range bound without a known size for 64 KiB, to tell what knowing the
+/// sizes would bring at most.
 struct DispatchUses {
+    static inline const bool guess = [] {
+        const char* const value = std::getenv("LICHII_DISPATCH_HAZARDS");
+        return value && std::atoi(value) == 3;
+    }();
     struct Range {
         u64 buffer;
         u64 begin;
@@ -43,6 +49,9 @@ struct DispatchUses {
     void AddRange(u64 buffer, u64 offset, u64 size, bool written) {
         if (buffer == 0 || size == 0) {
             return;
+        }
+        if (guess && size >= 0x700000) {
+            size = 0x10000;
         }
         ranges.push_back({buffer, offset, size == VK_WHOLE_SIZE ? ~u64{0} : offset + size, written});
     }
