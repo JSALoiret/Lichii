@@ -413,30 +413,6 @@ public:
     /// IR::Program::global_memory_routes
     std::vector<GlobalMemoryFunctions> global_memory_functions;
     std::unordered_map<const IR::Inst*, u32> global_memory_route;
-    /// Global memory loads of one block from the same base address, a constant offset apart: one
-    /// search and one branch per candidate buffer load all their words.
-    struct GlobalLoad {
-        s32 offset; ///< bytes from the address of the group's first load
-        u32 words;
-        bool operator==(const GlobalLoad&) const = default;
-    };
-    struct GlobalLoadGroup {
-        u32 function; ///< index in global_load_functions
-        std::vector<std::pair<const IR::Inst*, u32>> loads; ///< and the first of its words
-    };
-    struct GlobalLoadFunction {
-        u32 route; ///< index in global_memory_functions
-        std::vector<GlobalLoad> loads;
-        Id id{};
-    };
-    std::vector<GlobalLoadGroup> global_load_groups;
-    std::vector<GlobalLoadFunction> global_load_functions;
-    std::unordered_map<const IR::Inst*, u32> global_load_leaders; ///< first load to its group
-    std::unordered_map<const IR::Inst*, Id> global_load_values;   ///< loaded by their group
-    std::vector<Id> global_load_words; ///< private words a group's function returns through
-    void FindGlobalLoadGroups(const IR::Program& program);
-    /// The value of a load that belongs to a group, or an invalid Id
-    Id GroupedGlobalLoad(const IR::Inst& inst, Id address);
     Id global_bases_prologue{}; ///< reads the bases the routes compare with, called first
     [[nodiscard]] const GlobalMemoryFunctions& GlobalMemoryFunctionsOf(const IR::Inst& inst) const;
 

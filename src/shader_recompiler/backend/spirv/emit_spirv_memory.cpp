@@ -111,9 +111,6 @@ Id EmitLoadGlobalS16(EmitContext& ctx, IR::Inst* inst, Id address) {
 
 Id EmitLoadGlobal32(EmitContext& ctx, IR::Inst* inst, Id address) {
     if (ctx.profile.support_int64) {
-        if (const Id grouped{ctx.GroupedGlobalLoad(*inst, address)}; Sirit::ValidId(grouped)) {
-            return grouped;
-        }
         return ctx.OpFunctionCall(ctx.U32[1], ctx.GlobalMemoryFunctionsOf(*inst).load_u32, address);
     }
     LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
@@ -122,9 +119,6 @@ Id EmitLoadGlobal32(EmitContext& ctx, IR::Inst* inst, Id address) {
 
 Id EmitLoadGlobal64(EmitContext& ctx, IR::Inst* inst, Id address) {
     if (ctx.profile.support_int64) {
-        if (const Id grouped{ctx.GroupedGlobalLoad(*inst, address)}; Sirit::ValidId(grouped)) {
-            return grouped;
-        }
         return ctx.OpFunctionCall(ctx.U32[2], ctx.GlobalMemoryFunctionsOf(*inst).load_u32x2,
                                   address);
     }
@@ -134,9 +128,6 @@ Id EmitLoadGlobal64(EmitContext& ctx, IR::Inst* inst, Id address) {
 
 Id EmitLoadGlobal128(EmitContext& ctx, IR::Inst* inst, Id address) {
     if (ctx.profile.support_int64) {
-        if (const Id grouped{ctx.GroupedGlobalLoad(*inst, address)}; Sirit::ValidId(grouped)) {
-            return grouped;
-        }
         return ctx.OpFunctionCall(ctx.U32[4], ctx.GlobalMemoryFunctionsOf(*inst).load_u32x4,
                                   address);
     }
