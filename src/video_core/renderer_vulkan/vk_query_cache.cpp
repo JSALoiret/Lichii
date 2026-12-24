@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <chrono>
+#include <atomic>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -375,7 +376,31 @@ public:
                         : VK_QUERY_RESULT_WAIT_BIT;
                 const u32 fill =
                     VideoCommon::LichiiTune::fill_queries.load(std::memory_order_relaxed);
-                if (fill != 0) {
+                static std::atomic<u64> copies{}, copied{};
+                copied += amount;
+                if (++copies % 500 == 0) {
+                    LOG_INFO(Render_Vulkan, "Occlusion counts: {} copies, {} queries",
+                             copies.load(), copied.load());
+                }
+                if (fill == 3) {
+                    cmdbuf.CopyQueryPoolResults(query_pool, static_cast<u32>(start),
+                                                static_cast<u32>(amount), buffer,
+                                                static_cast<u32>(base_offset),
+                                                SamplesQueryBank::QUERY_SIZE,
+                                                VK_QUERY_RESULT_64_BIT);
+                } else if (fill == 4) {
+                    cmdbuf.FillBuffer(buffer, base_offset, amount * SamplesQueryBank::QUERY_SIZE,
+                                      1);
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                           copy_query_pool_barrier);
+                    cmdbuf.CopyQueryPoolResults(
+                        query_pool, static_cast<u32>(start + amount - 1), 1, buffer,
+                        static_cast<u32>(base_offset +
+                                         (amount - 1) * SamplesQueryBank::QUERY_SIZE),
+                        SamplesQueryBank::QUERY_SIZE,
+                        VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_64_BIT);
+                } else if (fill != 0) {
                     cmdbuf.FillBuffer(buffer, base_offset, amount * SamplesQueryBank::QUERY_SIZE,
                                       fill == 1 ? 0 : 1);
                 } else if (!wait_on_last || amount == 1) {

@@ -57,7 +57,8 @@ inline std::atomic<u32> no_dispatch_barrier{
 /// Query results copied without waiting for them (LICHII_NO_QUERY_WAIT).
 inline std::atomic<bool> no_query_wait{EnvInt("LICHII_NO_QUERY_WAIT", 0) != 0};
 /// Occlusion counts filled in instead of copied from the queries: 1 with zeros, 2 with nonzero
-/// values, so the cost of the copies can be told from the draws they decide (LICHII_FILL_QUERIES).
+/// values, so the cost of the copies can be told from the draws they decide. 3 copies them all in
+/// one unwaited call, 4 copies only the newest one, waited for (LICHII_FILL_QUERIES).
 inline std::atomic<u32> fill_queries{static_cast<u32>(EnvInt("LICHII_FILL_QUERIES", 0))};
 /// Every scissor is 8x8: hardly any pixel (LICHII_NO_PIXELS).
 inline std::atomic<bool> no_pixels{EnvInt("LICHII_NO_PIXELS", 0) != 0};
