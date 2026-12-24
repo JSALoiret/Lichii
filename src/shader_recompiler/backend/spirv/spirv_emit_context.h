@@ -413,6 +413,7 @@ public:
     /// IR::Program::global_memory_routes
     std::vector<GlobalMemoryFunctions> global_memory_functions;
     std::unordered_map<const IR::Inst*, u32> global_memory_route;
+    Id global_bases_prologue{}; ///< reads the bases the routes compare with, called first
     [[nodiscard]] const GlobalMemoryFunctions& GlobalMemoryFunctionsOf(const IR::Inst& inst) const;
 
     bool need_input_position_indirect{};

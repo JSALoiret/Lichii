@@ -1377,57 +1377,77 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     // LICHII_ROUTE32=1: the closest base search in 32-bit operations. Arc GPUs (Xe-HPG) have no
     // 64-bit integer ALU, so every 64-bit subtraction, comparison and selection is several
     // instructions there, for each candidate of each access.
-    static const bool route32{[] {
+    // +2: one OpSwitch reaches the buffer instead of one branch per candidate. +4: the bases are
+    // read once, at the start of the program.
+    static const u32 route32_mask{[] {
         const char* const value{std::getenv("LICHII_ROUTE32")};
-        return value && value[0] == '1';
+        return value ? static_cast<u32>(std::atoi(value)) : 0U;
     }()};
-    const auto search{[&](Id addr) {
-        const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
-        const auto base_address{[&](size_t index) {
-            const auto& ssbo{info.storage_buffers_descriptors[index]};
-            const Id words{EmitGetCbufU32x2(*this, IR::Value{ssbo.cbuf_index},
-                                           IR::Value{ssbo.cbuf_offset})};
-            if (ssbo.is_bindless_cbuf) {
-                const Id decoded{OpShiftLeftLogical(
-                    U64,
-                    OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, 0x00001fffffffffffULL)),
-                    Const(4U))};
-                return OpBitwiseAnd(U64, decoded, Constant(U64, ssbo_align_mask));
-            }
-            if (ssbo.indirect_offset == ~0U) {
-                return OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, ssbo_align_mask));
-            }
-            // The pointer is read through the buffer bound for the constant buffer pointer.
-            const auto holder{std::ranges::find_if(
-                info.storage_buffers_descriptors, [&ssbo](const auto& desc) {
-                    return desc.cbuf_index == ssbo.cbuf_index &&
-                           desc.cbuf_offset == ssbo.cbuf_offset && desc.indirect_offset == ~0U;
-                })};
-            if (holder == info.storage_buffers_descriptors.end()) {
-                return Constant(U64, ~u64{0});
-            }
-            const size_t holder_index{static_cast<size_t>(
-                std::distance(info.storage_buffers_descriptors.begin(), holder))};
-            const Id holder_low{OpCompositeExtract(U32[1], words, 0U)};
-            const Id byte{OpIAdd(U32[1],
-                                 OpBitwiseAnd(U32[1], holder_low,
-                                              Const(static_cast<u32>(profile.min_ssbo_alignment - 1))),
-                                 Const(ssbo.indirect_offset))};
-            const Id word_index{OpShiftRightLogical(U32[1], byte, Const(2U))};
-            const Id storage{ssbos[holder_index].U32};
-            const auto load_word{[&](Id word) {
-                return OpLoad(U32[1], OpAccessChain(storage_types.U32.element, storage, zero, word));
-            }};
-            const Id pointer_words{OpCompositeConstruct(
-                U32[2], load_word(word_index), load_word(OpIAdd(U32[1], word_index, Const(1U))))};
-            return OpBitwiseAnd(U64, OpBitcast(U64, pointer_words), Constant(U64, ssbo_align_mask));
+    const bool route32{(route32_mask & 1) != 0 && info.native_global_bounds &&
+                       !profile.select_global_memory_buffer};
+    const bool route32_switch{route32 && (route32_mask & 2) != 0};
+    const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
+    const auto base_address{[&](size_t index) {
+        const auto& ssbo{info.storage_buffers_descriptors[index]};
+        const Id words{EmitGetCbufU32x2(*this, IR::Value{ssbo.cbuf_index},
+                                       IR::Value{ssbo.cbuf_offset})};
+        if (ssbo.is_bindless_cbuf) {
+            const Id decoded{OpShiftLeftLogical(
+                U64,
+                OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, 0x00001fffffffffffULL)),
+                Const(4U))};
+            return OpBitwiseAnd(U64, decoded, Constant(U64, ssbo_align_mask));
+        }
+        if (ssbo.indirect_offset == ~0U) {
+            return OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, ssbo_align_mask));
+        }
+        // The pointer is read through the buffer bound for the constant buffer pointer.
+        const auto holder{std::ranges::find_if(
+            info.storage_buffers_descriptors, [&ssbo](const auto& desc) {
+                return desc.cbuf_index == ssbo.cbuf_index &&
+                       desc.cbuf_offset == ssbo.cbuf_offset && desc.indirect_offset == ~0U;
+            })};
+        if (holder == info.storage_buffers_descriptors.end()) {
+            return Constant(U64, ~u64{0});
+        }
+        const size_t holder_index{static_cast<size_t>(
+            std::distance(info.storage_buffers_descriptors.begin(), holder))};
+        const Id holder_low{OpCompositeExtract(U32[1], words, 0U)};
+        const Id byte{OpIAdd(U32[1],
+                             OpBitwiseAnd(U32[1], holder_low,
+                                          Const(static_cast<u32>(profile.min_ssbo_alignment - 1))),
+                             Const(ssbo.indirect_offset))};
+        const Id word_index{OpShiftRightLogical(U32[1], byte, Const(2U))};
+        const Id storage{ssbos[holder_index].U32};
+        const auto load_word{[&](Id word) {
+            return OpLoad(U32[1], OpAccessChain(storage_types.U32.element, storage, zero, word));
         }};
+        const Id pointer_words{OpCompositeConstruct(
+            U32[2], load_word(word_index), load_word(OpIAdd(U32[1], word_index, Const(1U))))};
+        return OpBitwiseAnd(U64, OpBitcast(U64, pointer_words), Constant(U64, ssbo_align_mask));
+    }};
+    std::vector<Id> base_variables; ///< each buffer's base words, read at the start of the program
+    if (route32 && (route32_mask & 4) != 0) {
+        const Id private_u32x2{TypePointer(spv::StorageClass::Private, U32[2])};
+        global_bases_prologue =
+            OpFunction(void_id, spv::FunctionControlMask::MaskNone, TypeFunction(void_id));
+        AddLabel();
+        for (size_t index = 0; index < info.storage_buffers_descriptors.size(); ++index) {
+            const Id variable{AddGlobalVariable(private_u32x2, spv::StorageClass::Private)};
+            interfaces.push_back(variable);
+            base_variables.push_back(variable);
+            OpStore(variable, OpBitcast(U32[2], base_address(index)));
+        }
+        OpReturn();
+        OpFunctionEnd();
+    }
+    const auto search{[&](Id addr) {
         std::vector<u32> candidates;
         std::vector<Id> bases;
         Id route{Const(~0U)};
         // The routed buffer's base, so the offset into it is computed once
         Id route_base{Constant(U64, u64{0})};
-        if (info.native_global_bounds && route32 && !profile.select_global_memory_buffer) {
+        if (route32) {
             // The same search as below. No binding reaches 4 GiB, so a buffer can hold the address
             // only when the high word of the distance is zero, and its low word is the offset.
             const Id addr_words{OpBitcast(U32[2], addr)};
@@ -1437,7 +1457,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             Id best{none};
             for (const u32 index : buffers) {
                 candidates.push_back(index);
-                const Id base_words{OpBitcast(U32[2], base_address(index))};
+                const Id base_words{base_variables.empty()
+                                        ? OpBitcast(U32[2], base_address(index))
+                                        : OpLoad(U32[2], base_variables[index])};
                 const Id base_low{OpCompositeExtract(U32[1], base_words, 0U)};
                 const Id base_high{OpCompositeExtract(U32[1], base_words, 1U)};
                 const Id low{OpISub(U32[1], addr_low, base_low)};
@@ -1521,14 +1543,16 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         }
         const auto& [candidates, route, route_base, route_offset] = found_route;
         const bool has_value{result_type.value != void_id.value};
-        if (select) {
+        if (select || route32_switch) {
             if (candidates.empty()) {
                 return fallback;
             }
             // Dispatch through a single OpSwitch instead of OpSelect on variable storage buffer
             // pointers. Declaring VariablePointersStorageBuffer hangs NVIDIA's driver on large
             // compute shaders, even without variable pointer instructions.
-            const Id offset{OpUConvert(U32[1], OpISub(U64, addr, route_base))};
+            const Id offset{ValidId(route_offset)
+                                ? route_offset
+                                : OpUConvert(U32[1], OpISub(U64, addr, route_base))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], offset, Const(shift))};
             const Id merge_label{OpLabel()};
             std::vector<Sirit::Literal> literals;
