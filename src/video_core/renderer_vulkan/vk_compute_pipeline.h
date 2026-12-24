@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <utility>
@@ -47,6 +48,8 @@ class Scheduler;
         VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     return uses_cooperative_matrix ? FullSubgroups : VkPipelineShaderStageCreateFlags{};
 }
+
+struct DispatchUses;
 
 class ComputePipeline {
 public:
@@ -218,6 +221,10 @@ private:
 
     /// Configure's tail, once the buffer entries are queued: image descriptors, descriptor
     /// memory and the binding.
+    /// What a dispatch reads and writes, for LICHII_DISPATCH_HAZARDS.
+    std::shared_ptr<const DispatchUses> ListUses(
+        TextureCache& texture_cache, std::span<const VideoCommon::ImageViewInOut> views,
+        const DescriptorUpdateEntry* entry, bool shadowed) const;
     ConfigureResult FinishConfigure(Scheduler& scheduler, TextureCache& texture_cache,
                                     std::span<const VideoCommon::ImageViewInOut> views,
                                     std::span<const VideoCommon::SamplerId> samplers,

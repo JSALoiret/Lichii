@@ -78,6 +78,7 @@
 #include "video_core/renderer_vulkan/submission_policy.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_dispatch_hazards.h"
 #include "video_core/renderer_vulkan/vk_depth_stencil_download.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -366,7 +367,12 @@ bool ViewportKeepsDepth(const Maxwell& regs) {
 constexpr float FAR_PLANE_DEPTH_BIAS = 16.0f;
 
 /// Earlier writes must be visible to a dispatch, including its indirect arguments.
-void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
+void RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool direct = false) {
+    if (DispatchHazards::mode != 0) [[unlikely]] {
+        auto& hazards = DispatchHazards::Get();
+        direct ? hazards.Barrier(cmdbuf) : hazards.FullBarrier(cmdbuf);
+        return;
+    }
     const u32 no_barrier =
         VideoCommon::LichiiTune::no_dispatch_barrier.load(std::memory_order_relaxed);
     if (no_barrier == 1) {
@@ -4082,7 +4088,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     const bool prepared_storage = PrepareComputeStorageWrites(dispatch.written_storage_buffers);
     bool marked_effects = false;
     if (marking_effects) {
-        scheduler.Record([](vk::CommandBuffer cmdbuf) { RecordDispatchBarrier(cmdbuf); });
+        scheduler.Record([](vk::CommandBuffer cmdbuf) { RecordDispatchBarrier(cmdbuf, true); });
         if (std::ranges::any_of(pipeline->WrittenImages(), [this](VideoCommon::ImageViewId id) {
                 return id && texture_cache.GetImageView(id).gpu_addr == oot_effects_address;
             })) {
@@ -4095,7 +4101,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     scheduler.Record([this, pipeline, grid = dispatch.grid, bind = std::move(deferred_bind),
                       marking_effects](vk::CommandBuffer cmdbuf) {
         if (!marking_effects) {
-            RecordDispatchBarrier(cmdbuf);
+            RecordDispatchBarrier(cmdbuf, true);
         }
         if (bind) {
             bind(cmdbuf);
@@ -4345,7 +4351,9 @@ void RasterizerVulkan::DispatchCompute() {
     const bool barrier_recorded = can_replace || marking_effects;
     if (barrier_recorded) {
         // Effects snapshots and temporal upscaling can record work before the native dispatch.
-        scheduler.Record([](vk::CommandBuffer cmdbuf) { RecordDispatchBarrier(cmdbuf); });
+        scheduler.Record([can_replace](vk::CommandBuffer cmdbuf) {
+            RecordDispatchBarrier(cmdbuf, !can_replace);
+        });
     }
     bool marked_effects = false;
     if (marking_effects) {
@@ -4375,11 +4383,12 @@ void RasterizerVulkan::DispatchCompute() {
                       replacement, replacement_failure, replacement_xess, replacement_frame,
                       barrier_recorded](vk::CommandBuffer cmdbuf) {
         if (!barrier_recorded) {
-            RecordDispatchBarrier(cmdbuf);
+            RecordDispatchBarrier(cmdbuf, true);
         }
         if (replacement && !replacement->EvaluationFailed() &&
                         !(replacement_failure &&
                             replacement_failure->load(std::memory_order_acquire))) {
+            DispatchHazards::Get().Forget();
             return;
         }
         if (replacement) {

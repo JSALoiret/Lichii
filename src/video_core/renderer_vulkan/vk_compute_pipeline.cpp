@@ -23,6 +23,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_dispatch_hazards.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binaries.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -1043,6 +1044,52 @@ bool ComputePipeline::ConfigureRender(BackHalf& half, const VideoCommon::Compute
                            deferred_bind) == ConfigureResult::Ready;
 }
 
+std::shared_ptr<const DispatchUses> ComputePipeline::ListUses(
+    TextureCache& texture_cache, std::span<const VideoCommon::ImageViewInOut> views,
+    const DescriptorUpdateEntry* entry, bool shadowed) const {
+    auto uses = std::make_shared<DispatchUses>();
+    const u32 num_texel = Shader::NumDescriptors(info.texture_buffer_descriptors) +
+                          Shader::NumDescriptors(info.image_buffer_descriptors);
+    uses->unknown = shadowed || num_texel != 0 || info.uses_global_memory;
+    const auto add_buffer = [&](bool written) {
+        if (uses_descriptor_buffer) {
+            uses->AddRange(entry->address.address != 0 ? 1 : 0, entry->address.address,
+                           entry->address.range, written);
+        } else {
+            uses->AddRange(reinterpret_cast<u64>(entry->buffer.buffer), entry->buffer.offset,
+                           entry->buffer.range, written);
+        }
+        ++entry;
+    };
+    for (const auto& desc : info.constant_buffer_descriptors) {
+        for (u32 i = 0; i < desc.count; ++i) {
+            add_buffer(false);
+        }
+    }
+    for (const auto& desc : info.storage_buffers_descriptors) {
+        for (u32 i = 0; i < desc.count; ++i) {
+            add_buffer(desc.is_written);
+        }
+    }
+    size_t index = num_texel;
+    const auto add_images = [&](const auto& desc, bool written) {
+        for (u32 i = 0; i < desc.count && index < views.size(); ++i, ++index) {
+            const VkImage image = texture_cache.GetImageView(views[index].id).ImageHandle();
+            if (image != VK_NULL_HANDLE &&
+                (written || uses->pictures.empty() || uses->pictures.back().image != image)) {
+                uses->pictures.push_back({image, written});
+            }
+        }
+    };
+    for (const auto& desc : info.texture_descriptors) {
+        add_images(desc, false);
+    }
+    for (const auto& desc : info.image_descriptors) {
+        add_images(desc, desc.is_written);
+    }
+    return uses;
+}
+
 ComputePipeline::ConfigureResult ComputePipeline::FinishConfigure(
     Scheduler& scheduler, TextureCache& texture_cache,
     std::span<const VideoCommon::ImageViewInOut> views,
@@ -1148,10 +1195,18 @@ ComputePipeline::ConfigureResult ComputePipeline::FinishConfigure(
         }
     }
 
+    std::shared_ptr<const DispatchUses> uses;
+    if (DispatchHazards::mode != 0) [[unlikely]] {
+        uses = ListUses(texture_cache, views, descriptor_data, shadow.has_value());
+    }
+
     const bool is_rescaling = !info.texture_descriptors.empty() || !info.image_descriptors.empty();
-    auto bind = [this, descriptor_data, is_rescaling, descriptor_buffer_offset,
+    auto bind = [this, uses = std::move(uses), descriptor_data, is_rescaling, descriptor_buffer_offset,
                       descriptor_buffer_chunk, bind_descriptor_buffer,
                       rescaling_data = rescaling.Data()](vk::CommandBuffer cmdbuf) {
+        if (uses) {
+            DispatchHazards::Get().Bind(cmdbuf, uses);
+        }
         if (bind_descriptor_buffer) {
             const VkDescriptorBufferBindingInfoEXT binding_info{
                 descriptor_buffer_ring.BindingInfo(descriptor_buffer_chunk)};
