@@ -4,11 +4,15 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 
 #include "common/common_types.h"
@@ -111,7 +115,7 @@ public:
 private:
     enum Outcome { Skipped, First, Unknown, Buffers, Pictures, Forced, NumOutcomes };
 
-    Outcome Judge(const DispatchUses& uses) const {
+    Outcome Judge(const DispatchUses& uses) {
         if (!open || std::string_view{vk::BarrierTune::where.function_name()}.find(
                          "EmitDispatchBarrier") == std::string_view::npos) {
             return First;
@@ -123,6 +127,11 @@ private:
             for (const auto& old : since.ranges) {
                 if ((use.written || old.written) && use.buffer == old.buffer &&
                     use.begin < old.end && old.begin < use.end) {
+                    // Every overlap, by the sizes and the kind: 1 read after write, 2 write after
+                    // read, 3 both written
+                    const u32 kind = (old.written ? 1 : 0) | (use.written ? 2 : 0);
+                    ++sizes[{old.end - old.begin, use.end - use.begin,
+                             std::min(use.end, old.end) - std::max(use.begin, old.begin), kind}];
                     return Buffers;
                 }
             }
@@ -168,6 +177,17 @@ private:
                      counts[Skipped], counts[First], counts[Unknown], counts[Buffers],
                      counts[Pictures], counts[Forced]);
             std::ranges::fill(counts, 0);
+            std::vector<std::pair<u32, std::array<u64, 4>>> top;
+            for (const auto& [key, count] : sizes) {
+                top.emplace_back(count, key);
+            }
+            std::ranges::sort(top, std::greater{});
+            for (size_t i = 0; i < std::min<size_t>(top.size(), 14); ++i) {
+                const auto& [count, key] = top[i];
+                LOG_INFO(Render_Vulkan, "Hazard x{}: before {} now {} overlap {} kind {}", count,
+                         key[0], key[1], key[2], key[3]);
+            }
+            sizes.clear();
         }
     }
 
@@ -178,6 +198,7 @@ private:
     bool forced{};
     bool open{};
     u32 counts[NumOutcomes]{};
+    std::map<std::array<u64, 4>, u32> sizes;
     std::chrono::steady_clock::time_point next_log{};
 };
 
