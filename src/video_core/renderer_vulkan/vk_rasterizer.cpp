@@ -375,8 +375,8 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
     if (no_barrier >= 2) {
         // Copies, render passes and guest waits record barriers of their own: when the last one on
         // this thread is a dispatch's, only dispatches ran since.
-        const bool chained = std::string_view{vk::BarrierTune::where.function_name()}.contains(
-            "RecordDispatchBarrier");
+        const bool chained = std::string_view{vk::BarrierTune::where.function_name()}.find(
+                                 "RecordDispatchBarrier") != std::string_view::npos;
         if (chained == (no_barrier == 2)) {
             return;
         }
