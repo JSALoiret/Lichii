@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <climits>
+#include <cstdlib>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -1371,7 +1372,15 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         std::vector<u32> candidates;
         Id route;
         Id route_base;
+        Id offset{}; ///< byte offset into the routed buffer, when the search computes it itself
     };
+    // LICHII_ROUTE32=1: the closest base search in 32-bit operations. Arc GPUs (Xe-HPG) have no
+    // 64-bit integer ALU, so every 64-bit subtraction, comparison and selection is several
+    // instructions there, for each candidate of each access.
+    static const bool route32{[] {
+        const char* const value{std::getenv("LICHII_ROUTE32")};
+        return value && value[0] == '1';
+    }()};
     const auto search{[&](Id addr) {
         const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
         const auto base_address{[&](size_t index) {
@@ -1418,6 +1427,31 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         Id route{Const(~0U)};
         // The routed buffer's base, so the offset into it is computed once
         Id route_base{Constant(U64, u64{0})};
+        if (info.native_global_bounds && route32 && !profile.select_global_memory_buffer) {
+            // The same search as below. No binding reaches 4 GiB, so a buffer can hold the address
+            // only when the high word of the distance is zero, and its low word is the offset.
+            const Id addr_words{OpBitcast(U32[2], addr)};
+            const Id addr_low{OpCompositeExtract(U32[1], addr_words, 0U)};
+            const Id addr_high{OpCompositeExtract(U32[1], addr_words, 1U)};
+            const Id none{Const(~0U)};
+            Id best{none};
+            for (const u32 index : buffers) {
+                candidates.push_back(index);
+                const Id base_words{OpBitcast(U32[2], base_address(index))};
+                const Id base_low{OpCompositeExtract(U32[1], base_words, 0U)};
+                const Id base_high{OpCompositeExtract(U32[1], base_words, 1U)};
+                const Id low{OpISub(U32[1], addr_low, base_low)};
+                const Id borrow{OpSelect(U32[1], OpULessThan(U1, addr_low, base_low), Const(1U),
+                                         zero)};
+                const Id same_high{
+                    OpIEqual(U1, addr_high, OpIAdd(U32[1], base_high, borrow))};
+                const Id better{
+                    OpLogicalAnd(U1, same_high, OpULessThan(U1, low, best))};
+                best = OpSelect(U32[1], better, low, best);
+                route = OpSelect(U32[1], better, Const(index), route);
+            }
+            return Route{std::move(candidates), route, route_base, best};
+        }
         if (info.native_global_bounds) {
             // Native pointers carry no NVN size word. The address belongs to the candidate buffer
             // whose base is the closest one at or below it (bounds come from the binding).
@@ -1485,7 +1519,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         } else {
             found_route = search(addr);
         }
-        const auto& [candidates, route, route_base] = found_route;
+        const auto& [candidates, route, route_base, route_offset] = found_route;
         const bool has_value{result_type.value != void_id.value};
         if (select) {
             if (candidates.empty()) {
@@ -1537,7 +1571,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             OpBranchConditional(routed, then_label, merge_label);
             AddLabel(then_label);
             const Id ssbo_id{ssbos[candidates[i]].*ssbo_member};
-            const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, route_base))};
+            const Id ssbo_offset{ValidId(route_offset)
+                                     ? route_offset
+                                     : OpUConvert(U32[1], OpISub(U64, addr, route_base))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
             const Id result{
                 callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index)};
