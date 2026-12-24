@@ -4,8 +4,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -21,6 +26,172 @@
 namespace Vulkan::vk {
 
 namespace {
+
+/// LICHII_BARRIER_EXACT=1: MEMORY_READ and MEMORY_WRITE replaced by the accesses the barrier's own
+/// stages can make, which is all they mean there. Intel's Arc drivers flush the large cache for
+/// the two broad ones.
+/// The others are measurements, none is safe to play with:
+/// LICHII_BARRIER_NOFLUSH: barriers that wait but make no write visible (image layouts still change).
+/// LICHII_BARRIER_DROP: barriers left out (those that change an image layout keep that part).
+/// Both take "all" or a list of kinds, as LICHII_BARRIER_LOG=1 names them.
+struct BarrierTuneOptions {
+    explicit BarrierTuneOptions() {
+        const auto flag = [](const char* name) {
+            const char* const value = std::getenv(name);
+            return value != nullptr && value[0] == '1';
+        };
+        exact = flag("LICHII_BARRIER_EXACT");
+        log = flag("LICHII_BARRIER_LOG");
+        no_flush = List("LICHII_BARRIER_NOFLUSH");
+        drop = List("LICHII_BARRIER_DROP");
+    }
+
+    static std::vector<u32> List(const char* name) {
+        std::vector<u32> kinds;
+        const char* value = std::getenv(name);
+        if (value == nullptr) {
+            return kinds;
+        }
+        if (std::string_view{value} == "all") {
+            return {0};
+        }
+        while (*value != '\0') {
+            char* end;
+            const u32 kind = static_cast<u32>(std::strtoul(value, &end, 16));
+            if (end == value) {
+                break;
+            }
+            kinds.push_back(kind);
+            value = *end == ',' ? end + 1 : end;
+        }
+        return kinds;
+    }
+
+    [[nodiscard]] static bool Has(const std::vector<u32>& kinds, u32 kind) {
+        return !kinds.empty() && (kinds[0] == 0 || std::ranges::find(kinds, kind) != kinds.end());
+    }
+
+    [[nodiscard]] bool Any() const {
+        return exact || log || !no_flush.empty() || !drop.empty();
+    }
+
+    bool exact{};
+    bool log{};
+    std::vector<u32> no_flush;
+    std::vector<u32> drop;
+};
+
+const BarrierTuneOptions& TuneOptions() {
+    static const BarrierTuneOptions options;
+    return options;
+}
+
+/// `access` with MEMORY_READ and MEMORY_WRITE replaced by what `stages` can do. Unchanged when a
+/// stage isn't known here.
+VkAccessFlags ExactAccess(VkPipelineStageFlags stages, VkAccessFlags access) {
+    static constexpr VkAccessFlags BROAD = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    if ((access & BROAD) == 0) {
+        return access;
+    }
+    static constexpr VkPipelineStageFlags SHADERS =
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+        VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+        VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT |
+        VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+    struct Entry {
+        VkPipelineStageFlags stages;
+        VkAccessFlags reads;
+        VkAccessFlags writes;
+    };
+    static constexpr std::array ENTRIES{
+        Entry{SHADERS, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT,
+              VK_ACCESS_SHADER_WRITE_BIT},
+        Entry{VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, 0},
+        Entry{VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, 0},
+        Entry{VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+              VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, 0},
+        Entry{VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT},
+        Entry{VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
+              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
+        Entry{VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+              VK_ACCESS_TRANSFER_WRITE_BIT},
+        Entry{VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT, VK_ACCESS_HOST_WRITE_BIT},
+        Entry{VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+              VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT,
+              VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                  VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT},
+        Entry{VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0},
+    };
+    VkPipelineStageFlags known = 0;
+    VkAccessFlags reads = 0;
+    VkAccessFlags writes = 0;
+    for (const Entry& entry : ENTRIES) {
+        known |= entry.stages;
+        if ((stages & entry.stages) != 0) {
+            reads |= entry.reads;
+            writes |= entry.writes;
+        }
+    }
+    if ((stages & ~known) != 0) {
+        return access;
+    }
+    return (access & ~BROAD) | ((access & VK_ACCESS_MEMORY_READ_BIT) != 0 ? reads : 0) |
+           ((access & VK_ACCESS_MEMORY_WRITE_BIT) != 0 ? writes : 0);
+}
+
+/// One kind of barrier: its stages, its accesses, and whether it changes an image layout.
+struct BarrierKind {
+    VkPipelineStageFlags src;
+    VkPipelineStageFlags dst;
+    VkAccessFlags src_access;
+    VkAccessFlags dst_access;
+    u32 parts; ///< 1 memory, 2 buffer, 4 image kept in its layout, 8 image changing layout
+
+    auto operator<=>(const BarrierKind&) const = default;
+
+    [[nodiscard]] u32 Hash() const {
+        u64 hash = 0xcbf29ce484222325ULL;
+        for (const u32 word : {src, dst, src_access, dst_access, parts}) {
+            hash = (hash ^ word) * 0x100000001b3ULL;
+            hash ^= hash >> 29;
+        }
+        const u32 kind = static_cast<u32>(hash ^ (hash >> 32));
+        return kind == 0 ? 1 : kind;
+    }
+};
+
+void LogBarrier(const BarrierKind& kind) {
+    static std::mutex mutex;
+    static std::map<BarrierKind, u64> counts;
+    static u64 total = 0;
+    static auto last = std::chrono::steady_clock::now();
+    std::scoped_lock lock{mutex};
+    ++counts[kind];
+    ++total;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds{2}) {
+        return;
+    }
+    last = now;
+    std::vector<std::pair<u64, BarrierKind>> sorted;
+    for (const auto& [key, count] : counts) {
+        sorted.emplace_back(count, key);
+    }
+    std::ranges::sort(sorted, std::greater{});
+    LOG_INFO(Render_Vulkan, "Barriers: {} of {} kinds in 2 s", total, counts.size());
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 40); ++i) {
+        const auto& [count, key] = sorted[i];
+        LOG_INFO(Render_Vulkan,
+                 "Barrier {:08x}: {} stages {:x} -> {:x}, accesses {:x} -> {:x}, parts {:x}",
+                 key.Hash(), count, key.src, key.dst, key.src_access, key.dst_access, key.parts);
+    }
+    counts.clear();
+    total = 0;
+}
 
 template <typename Func>
 void SortPhysicalDevices(std::vector<VkPhysicalDevice>& devices, const InstanceDispatch& dld,
@@ -315,6 +486,74 @@ void SetObjectName(const DeviceDispatch* dld, VkDevice device, T handle, VkObjec
 }
 
 } // Anonymous namespace
+
+const bool BarrierTune::enabled = TuneOptions().Any();
+
+bool BarrierTune::Apply(VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                        Span<VkMemoryBarrier>& memory_barriers,
+                        Span<VkBufferMemoryBarrier>& buffer_barriers,
+                        Span<VkImageMemoryBarrier>& image_barriers) noexcept {
+    if (memory_barriers.size() > MaxBarriers || buffer_barriers.size() > MaxBarriers ||
+        image_barriers.size() > MaxBarriers) {
+        return true;
+    }
+    const BarrierTuneOptions& options = TuneOptions();
+    BarrierKind kind{.src = src, .dst = dst, .src_access = 0, .dst_access = 0, .parts = 0};
+    const auto note = [&kind](const auto& barrier, u32 part) {
+        kind.src_access |= barrier.srcAccessMask;
+        kind.dst_access |= barrier.dstAccessMask;
+        kind.parts |= part;
+    };
+    const auto changes = [](const VkImageMemoryBarrier& barrier) {
+        return barrier.oldLayout != barrier.newLayout ||
+               barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex;
+    };
+    for (const auto& barrier : memory_barriers) {
+        note(barrier, 1);
+    }
+    for (const auto& barrier : buffer_barriers) {
+        note(barrier, 2);
+    }
+    for (const auto& barrier : image_barriers) {
+        note(barrier, changes(barrier) ? 8 : 4);
+    }
+    if (options.log) {
+        LogBarrier(kind);
+    }
+    const u32 hash = kind.Hash();
+    const bool drop = BarrierTuneOptions::Has(options.drop, hash);
+    const bool no_flush = BarrierTuneOptions::Has(options.no_flush, hash);
+    if (!drop && !no_flush && !options.exact) {
+        return true;
+    }
+    const auto rewrite = [&](auto barrier) {
+        if (no_flush) {
+            barrier.srcAccessMask = 0;
+            barrier.dstAccessMask = 0;
+        } else if (options.exact) {
+            barrier.srcAccessMask = ExactAccess(src, barrier.srcAccessMask);
+            barrier.dstAccessMask = ExactAccess(dst, barrier.dstAccessMask);
+        }
+        return barrier;
+    };
+    size_t num_images = 0;
+    for (const auto& barrier : image_barriers) {
+        if (!drop || changes(barrier)) {
+            images[num_images++] = rewrite(barrier);
+        }
+    }
+    if (drop) {
+        memory_barriers = {};
+        buffer_barriers = {};
+    } else {
+        std::ranges::transform(memory_barriers, memory.begin(), rewrite);
+        std::ranges::transform(buffer_barriers, buffers.begin(), rewrite);
+        memory_barriers = {memory.data(), memory_barriers.size()};
+        buffer_barriers = {buffers.data(), buffer_barriers.size()};
+    }
+    image_barriers = {images.data(), num_images};
+    return !drop || num_images != 0;
+}
 
 bool Load(InstanceDispatch& dld) noexcept {
 #define X(name) Proc(dld.name, dld, #name)

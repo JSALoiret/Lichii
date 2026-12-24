@@ -1409,6 +1409,24 @@ private:
     }
 };
 
+/// Barriers rewritten as they are recorded (vulkan_wrapper.cpp, which lists the variables): the
+/// accesses its stages can't make taken out of a barrier, and measurements of what each costs.
+struct BarrierTune {
+    static constexpr u32 MaxBarriers = 16;
+
+    /// Set by any LICHII_BARRIER_* variable
+    static const bool enabled;
+
+    std::array<VkMemoryBarrier, MaxBarriers> memory;
+    std::array<VkBufferMemoryBarrier, MaxBarriers> buffers;
+    std::array<VkImageMemoryBarrier, MaxBarriers> images;
+
+    /// Points the spans at rewritten copies. False when nothing is left to record.
+    bool Apply(VkPipelineStageFlags src, VkPipelineStageFlags dst,
+               Span<VkMemoryBarrier>& memory_barriers, Span<VkBufferMemoryBarrier>& buffer_barriers,
+               Span<VkImageMemoryBarrier>& image_barriers) noexcept;
+};
+
 class CommandBuffer {
 public:
     CommandBuffer() noexcept = default;
@@ -1968,6 +1986,12 @@ private:
                          VkDependencyFlags dependency_flags, Span<VkMemoryBarrier> memory_barriers,
                          Span<VkBufferMemoryBarrier> buffer_barriers,
                          Span<VkImageMemoryBarrier> image_barriers) const noexcept {
+        BarrierTune tune;
+        if (BarrierTune::enabled &&
+            !tune.Apply(src_stage_mask, dst_stage_mask, memory_barriers, buffer_barriers,
+                        image_barriers)) [[unlikely]] {
+            return;
+        }
         static constexpr u32 MaxBarriers = 16;
         if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
             buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
