@@ -51,7 +51,8 @@ inline std::atomic<bool> turbo{true};
 
 /// Measurements only, none is safe to play with: each takes a cost of the host GPU away to tell
 /// how much the frame rate gains at most. The variables are for a replay, which has no debug server.
-/// 1: no barrier before a dispatch (LICHII_NO_DISPATCH_BARRIER).
+/// 1: no barrier before a dispatch (LICHII_NO_DISPATCH_BARRIER). 2: none between dispatches that
+/// follow one another, 3: only those; both with LICHII_BARRIER_EXACT=1, which notes the sites.
 inline std::atomic<u32> no_dispatch_barrier{
     static_cast<u32>(EnvInt("LICHII_NO_DISPATCH_BARRIER", 0))};
 /// Query results copied without waiting for them (LICHII_NO_QUERY_WAIT).

@@ -367,8 +367,19 @@ constexpr float FAR_PLANE_DEPTH_BIAS = 16.0f;
 
 /// Earlier writes must be visible to a dispatch, including its indirect arguments.
 void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
-    if (VideoCommon::LichiiTune::no_dispatch_barrier.load(std::memory_order_relaxed) == 1) {
+    const u32 no_barrier =
+        VideoCommon::LichiiTune::no_dispatch_barrier.load(std::memory_order_relaxed);
+    if (no_barrier == 1) {
         return;
+    }
+    if (no_barrier >= 2) {
+        // Copies, render passes and guest waits record barriers of their own: when the last one on
+        // this thread is a dispatch's, only dispatches ran since.
+        const bool chained = std::string_view{vk::BarrierTune::where.function_name()}.contains(
+            "RecordDispatchBarrier");
+        if (chained == (no_barrier == 2)) {
+            return;
+        }
     }
     static constexpr VkMemoryBarrier READ_BARRIER{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
