@@ -1374,18 +1374,16 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         Id route_base;
         Id offset{}; ///< byte offset into the routed buffer, when the search computes it itself
     };
-    // LICHII_ROUTE32=1: the closest base search in 32-bit operations. Arc GPUs (Xe-HPG) have no
-    // 64-bit integer ALU, so every 64-bit subtraction, comparison and selection is several
-    // instructions there, for each candidate of each access.
-    // +2: one OpSwitch reaches the buffer instead of one branch per candidate. +4: the bases are
-    // read once, at the start of the program.
-    static const u32 route32_mask{[] {
+    // LICHII_ROUTE32=1: the closest base search in 32-bit operations, with the bases read once at
+    // the start of the program. Arc GPUs (Xe-HPG) have no 64-bit integer ALU, so every 64-bit
+    // subtraction, comparison and selection is several instructions there, for each candidate of
+    // each access.
+    static const bool route32_enabled{[] {
         const char* const value{std::getenv("LICHII_ROUTE32")};
-        return value ? static_cast<u32>(std::atoi(value)) : 0U;
+        return value && value[0] == '1';
     }()};
-    const bool route32{(route32_mask & 1) != 0 && info.native_global_bounds &&
+    const bool route32{route32_enabled && info.native_global_bounds &&
                        !profile.select_global_memory_buffer};
-    const bool route32_switch{route32 && (route32_mask & 2) != 0};
     const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
     const auto base_address{[&](size_t index) {
         const auto& ssbo{info.storage_buffers_descriptors[index]};
@@ -1408,7 +1406,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                        desc.cbuf_offset == ssbo.cbuf_offset && desc.indirect_offset == ~0U;
             })};
         if (holder == info.storage_buffers_descriptors.end()) {
-            return Constant(U64, ~u64{0});
+            return Constant(U64, 0xffffffff00000000ULL); // above every address
         }
         const size_t holder_index{static_cast<size_t>(
             std::distance(info.storage_buffers_descriptors.begin(), holder))};
@@ -1427,7 +1425,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         return OpBitwiseAnd(U64, OpBitcast(U64, pointer_words), Constant(U64, ssbo_align_mask));
     }};
     std::vector<Id> base_variables; ///< each buffer's base words, read at the start of the program
-    if (route32 && (route32_mask & 4) != 0) {
+    if (route32) {
         const Id private_u32x2{TypePointer(spv::StorageClass::Private, U32[2])};
         global_bases_prologue =
             OpFunction(void_id, spv::FunctionControlMask::MaskNone, TypeFunction(void_id));
@@ -1457,18 +1455,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             Id best{none};
             for (const u32 index : buffers) {
                 candidates.push_back(index);
-                const Id base_words{base_variables.empty()
-                                        ? OpBitcast(U32[2], base_address(index))
-                                        : OpLoad(U32[2], base_variables[index])};
+                const Id base_words{OpLoad(U32[2], base_variables[index])};
                 const Id base_low{OpCompositeExtract(U32[1], base_words, 0U)};
                 const Id base_high{OpCompositeExtract(U32[1], base_words, 1U)};
                 const Id low{OpISub(U32[1], addr_low, base_low)};
-                const Id borrow{OpSelect(U32[1], OpULessThan(U1, addr_low, base_low), Const(1U),
-                                         zero)};
-                const Id same_high{
-                    OpIEqual(U1, addr_high, OpIAdd(U32[1], base_high, borrow))};
-                const Id better{
-                    OpLogicalAnd(U1, same_high, OpULessThan(U1, low, best))};
+                const Id borrow{
+                    OpSelect(U32[1], OpULessThan(U1, addr_low, base_low), Const(1U), zero)};
+                const Id same_high{OpIEqual(U1, addr_high, OpIAdd(U32[1], base_high, borrow))};
+                const Id better{OpLogicalAnd(U1, same_high, OpULessThan(U1, low, best))};
                 best = OpSelect(U32[1], better, low, best);
                 route = OpSelect(U32[1], better, Const(index), route);
             }
@@ -1543,16 +1537,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         }
         const auto& [candidates, route, route_base, route_offset] = found_route;
         const bool has_value{result_type.value != void_id.value};
-        if (select || route32_switch) {
+        if (select) {
             if (candidates.empty()) {
                 return fallback;
             }
             // Dispatch through a single OpSwitch instead of OpSelect on variable storage buffer
             // pointers. Declaring VariablePointersStorageBuffer hangs NVIDIA's driver on large
             // compute shaders, even without variable pointer instructions.
-            const Id offset{ValidId(route_offset)
-                                ? route_offset
-                                : OpUConvert(U32[1], OpISub(U64, addr, route_base))};
+            const Id offset{OpUConvert(U32[1], OpISub(U64, addr, route_base))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], offset, Const(shift))};
             const Id merge_label{OpLabel()};
             std::vector<Sirit::Literal> literals;
