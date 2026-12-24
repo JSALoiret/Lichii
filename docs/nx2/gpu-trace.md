@@ -12,6 +12,7 @@ Use synthetic traces for public examples and tests.
 
 ```sh
 eden-cli --replay <trace> --out <dir> [--frames N] [--device N]
+         [--settings <ini>] [--set <name>=<value>]... [--bench N]
 ```
 
 The replay needs no game, no window and no keys. It brings up the GPU on a bare `Core::System` (`System::InitializeForGpuReplay`: kernel, Host1x and the GPU, no process, audio or services), restores the snapshot and feeds the records through the GPU in order. It writes per present:
@@ -19,7 +20,21 @@ The replay needs no game, no window and no keys. It brings up the GPU on a bare 
 - `frame-NNNN.png`: the composited frame at the size of its largest layer (crop rectangle), through the renderer's screenshot path.
 - `frames.json`: per frame its file, size, XXH3-128 hash of the RGBA bytes and the wall time since the previous frame, plus the program id and the device that replayed it.
 
-The window is a `VK_EXT_headless_surface` surface (`WindowSystemType::Headless`), so any Vulkan driver with that extension works, Mesa's lavapipe included.
+The window is a `VK_EXT_headless_surface` surface (`WindowSystemType::Headless`), so any Vulkan driver with that extension works, Mesa's lavapipe included. Windows drivers have no such extension: there the replay makes a window it never shows, so it must run in the session of the display, not in a service or over SSH.
+
+Settings have their default values. `--settings <ini>` takes those of the `[Renderer]` group of a settings file (`qt-config.ini`), which it only reads, and `--set <name>=<value>` gives one, by its name and as it is written there. The later argument wins. The log lists the settings of the replay. A few are fixed: no draw is left out while its shader is built, and the resolution is 1x.
+
+### Timing the host GPU
+
+`--bench N` writes no PNG file. Nothing waits for the host GPU between two presents, vsync is off, and `frames.json` holds what each present cost the host GPU, from two timestamps per submission:
+
+- `gpu_ms`: time it spent on the present's submissions, without the gaps between them. This is the one to compare: it doesn't depend on how fast the replay feeds the GPU. It does depend on the GPU's clock, so note that too.
+- `interval_ms`: from the previous present's end to this one's, gaps included.
+- `submissions`: how many there were.
+
+`bench` holds the mean, the median and the 95th percentile of the presents after the first N, which also fill the caches. Replay a trace once before timing it, for its pipelines to be in the shader cache.
+
+These work in a replay as in a game: `EDEN_DKB_FRAME_TRACE=1` logs the draws and the passes of a frame a second, and `EDEN_DKB_GPU_SITES=1` adds the time per source line. `LICHII_TRACE_PERIOD_MS=0` takes every frame it can instead, since a replay lasts a few seconds. `LICHII_NO_DISPATCH_BARRIER=1`, `LICHII_NO_QUERY_WAIT=1`, `LICHII_NO_PIXELS=1` and `LICHII_NO_MESH=1` each take a cost away to tell what it was worth: the image is wrong with them.
 
 `eden-cli --gpu-trace-sample <trace>` writes a synthetic trace that needs no game: one Switch 2 channel whose four frames are two CPU-written images and two sets of 3D engine clears (whole and scissored). The unit tests read it back (`[gpu_trace]`).
 

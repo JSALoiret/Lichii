@@ -50,15 +50,20 @@ inline std::atomic<bool> mesh_check{EnvInt("LICHII_MESH_CHECK", 0) != 0};
 inline std::atomic<bool> turbo{true};
 
 /// Measurements only, none is safe to play with: each takes a cost of the host GPU away to tell
-/// how much the frame rate gains at most.
-/// 1: no barrier before a dispatch.
-inline std::atomic<u32> no_dispatch_barrier{0};
-/// Query results copied without waiting for them.
-inline std::atomic<bool> no_query_wait{false};
-/// Every scissor is 8x8: hardly any pixel.
-inline std::atomic<bool> no_pixels{false};
-/// Mesh draws are left out.
-inline std::atomic<bool> no_mesh{false};
+/// how much the frame rate gains at most. The variables are for a replay, which has no debug server.
+/// 1: no barrier before a dispatch (LICHII_NO_DISPATCH_BARRIER).
+inline std::atomic<u32> no_dispatch_barrier{
+    static_cast<u32>(EnvInt("LICHII_NO_DISPATCH_BARRIER", 0))};
+/// Query results copied without waiting for them (LICHII_NO_QUERY_WAIT).
+inline std::atomic<bool> no_query_wait{EnvInt("LICHII_NO_QUERY_WAIT", 0) != 0};
+/// Every scissor is 8x8: hardly any pixel (LICHII_NO_PIXELS).
+inline std::atomic<bool> no_pixels{EnvInt("LICHII_NO_PIXELS", 0) != 0};
+/// Mesh draws are left out (LICHII_NO_MESH).
+inline std::atomic<bool> no_mesh{EnvInt("LICHII_NO_MESH", 0) != 0};
+
+/// Keeps the host GPU time of every frame (RendererBase::TakeFrameTimes). Set before the renderer
+/// starts: a replay's --bench does.
+inline std::atomic<bool> time_frames{false};
 
 /// Merging of consecutive barriers (LICHII_MERGE_BARRIERS), in vulkan_device.cpp.
 void SetMergeBarriers(bool on);

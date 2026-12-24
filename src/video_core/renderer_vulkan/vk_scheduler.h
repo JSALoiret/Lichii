@@ -27,6 +27,7 @@
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
+#include "video_core/gpu_frame_time.h"
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
@@ -123,6 +124,9 @@ public:
     }
     /// Host GPU busy time of the last sampled frame, nullopt when none was taken in 3 s.
     [[nodiscard]] std::optional<double> GpuBusyMs() const;
+    /// GPU thread: submits what is recorded, waits for the host GPU, then gives the time of each
+    /// frame since the start. Empty unless LichiiTune::time_frames was on then.
+    [[nodiscard]] std::vector<VideoCommon::GpuFrameTime> TakeFrameTimes();
     void TraceGraphicsPipeline(const std::array<u64, 6>& hashes);
     void TraceComputePipeline(u64 hash);
     /// TraceGpuWork's size.y for a task/mesh draw.
@@ -900,6 +904,15 @@ private:
     s64 trace_frame_end_ns{};
     s64 trace_sample_begin_ns{};
     s64 trace_sample_end_ns{};
+
+    /// LichiiTune::time_frames: two timestamps per submission, all kept until TakeFrameTimes. The
+    /// worker thread owns the counts.
+    static constexpr u32 TimedMaxSubmissions = 32768;
+    vk::QueryPool timed_query_pool;
+    u32 timed_submissions{};
+    bool timed_recording{};
+    /// How many submissions were made by the end of each frame.
+    std::vector<u32> timed_frame_ends;
 
     std::atomic<u32> gpu_busy_marks{};
     struct GpuBusySample {

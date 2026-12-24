@@ -19,6 +19,7 @@
 #include "common/settings_enums.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_frame_time.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace Core::Frontend {
@@ -109,6 +110,12 @@ public:
     /// Host GPU busy time of the last sampled frame, nullopt when it isn't measured
     [[nodiscard]] virtual std::optional<double> GetGpuBusyMs() const {
         return std::nullopt;
+    }
+
+    /// GPU thread: waits for the host GPU, then gives what each frame since the start cost it.
+    /// Empty unless LichiiTune::time_frames was on when the renderer started.
+    [[nodiscard]] virtual std::vector<VideoCommon::GpuFrameTime> TakeFrameTimes() {
+        return {};
     }
 
     /// The GPU memory in use, a line per heap group. Can wait for the allocator's lock.

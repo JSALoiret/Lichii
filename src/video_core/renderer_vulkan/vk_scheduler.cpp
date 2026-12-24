@@ -156,6 +156,16 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
                 .pipelineStatistics = 0,
             });
             trace_submissions.resize(TraceMaxSubmissions);
+            if (VideoCommon::LichiiTune::time_frames.load(std::memory_order_relaxed)) {
+                timed_query_pool = device.GetLogical().CreateQueryPool({
+                    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                    .queryCount = TimedMaxSubmissions * 2,
+                    .pipelineStatistics = 0,
+                });
+            }
             if (Common::DkbFrameTrace::Enabled()) {
                 trace_work_pool = device.GetLogical().CreateQueryPool({
                     .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -391,6 +401,9 @@ Scheduler::FrameMark Scheduler::NextFrameMark() {
     if (Common::DkbFrameTrace::Enabled()) {
         return FrameMark::Both;
     }
+    if (timed_query_pool) {
+        return FrameMark::End;
+    }
     u32 marks = gpu_busy_marks.load(std::memory_order_relaxed);
     if (marks == 0 ||
         !gpu_busy_marks.compare_exchange_strong(marks, marks - 1, std::memory_order_relaxed)) {
@@ -415,6 +428,37 @@ std::optional<double> Scheduler::GpuBusyMs() const {
         return std::nullopt;
     }
     return gpu_busy->ms;
+}
+
+std::vector<VideoCommon::GpuFrameTime> Scheduler::TakeFrameTimes() {
+    if (!timed_query_pool) {
+        return {};
+    }
+    Finish();
+    WaitWorker();
+    std::vector<u64> ticks(size_t{timed_submissions} * 2);
+    if (ticks.empty() ||
+        device.GetLogical().GetQueryResults(
+            *timed_query_pool, 0, static_cast<u32>(ticks.size()), ticks.size() * sizeof(u64),
+            ticks.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "No host GPU times: {} submissions", timed_submissions);
+        return {};
+    }
+    std::vector<std::pair<u64, u64>> submissions;
+    submissions.reserve(timed_submissions);
+    for (size_t i = 0; i < ticks.size(); i += 2) {
+        const u64 start =
+            Common::DkbFrameTrace::TimestampDelta(ticks[0], ticks[i], trace_timestamp_bits);
+        submissions.emplace_back(start, start + Common::DkbFrameTrace::TimestampDelta(
+                                                    ticks[i], ticks[i + 1], trace_timestamp_bits));
+    }
+    if (timed_submissions == TimedMaxSubmissions) {
+        LOG_WARNING(Render_Vulkan, "Host GPU times: only the first {} submissions were timed",
+                    TimedMaxSubmissions);
+        std::erase_if(timed_frame_ends, [](u32 end) { return end == TimedMaxSubmissions; });
+    }
+    return VideoCommon::SplitFrameTimes(submissions, timed_frame_ends,
+                                        trace_timestamp_period / 1e6);
 }
 
 void Scheduler::OpenHoistSlot() {
@@ -838,6 +882,14 @@ void Scheduler::AllocateWorkerCommandBuffer() {
     upload_cmdbuf_has_writes = false;
     if (trace_query_pool && !trace_gpu_failed && (trace_gpu_pending || trace_gpu_sampling)) {
         TraceGpuSubmission();
+    }
+    if (timed_query_pool && timed_submissions < TimedMaxSubmissions) {
+        // The upload command buffer runs first.
+        vk::CommandBuffer first_cmdbuf = EnsureUploadCommandBuffer(false);
+        first_cmdbuf.ResetQueryPool(*timed_query_pool, timed_submissions * 2, 2);
+        first_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *timed_query_pool,
+                                    timed_submissions * 2);
+        timed_recording = true;
     }
 }
 
@@ -1322,7 +1374,8 @@ void Scheduler::TraceGpuSubmission() {
         trace_gpu_count = 0;
         trace_gpu_skipped = 0;
         trace_gpu_pending = false;
-        trace_gpu_rate.next = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+        trace_gpu_rate.next =
+            std::chrono::steady_clock::now() + Common::DkbFrameTrace::SamplePeriod();
     }
     if (!trace_gpu_sampling || trace_gpu_count == TraceMaxSubmissions) {
         return;
@@ -1398,6 +1451,12 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             trace_work = {};
             trace_pass = {};
         }
+        if (timed_recording) {
+            cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *timed_query_pool,
+                                  timed_submissions * 2 + 1);
+            ++timed_submissions;
+            timed_recording = false;
+        }
         cmdbuf.End();
 
         if (on_submit) {
@@ -1422,6 +1481,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             break;
         }
         if (trace_frame_end != 0) {
+            if (timed_query_pool) {
+                timed_frame_ends.push_back(timed_submissions);
+            }
             if (trace_gpu_sampling) {
                 trace_gpu_pending = true;
                 trace_gpu_sampling = false;

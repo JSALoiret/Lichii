@@ -94,6 +94,8 @@ public:
         return scheduler.GpuBusyMs();
     }
 
+    [[nodiscard]] std::vector<VideoCommon::GpuFrameTime> TakeFrameTimes() override;
+
     // Enhanced platform-specific initialization
     void InitializePlatformSpecific();
 

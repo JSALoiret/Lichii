@@ -873,7 +873,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
 
     // Intel's Astral Chain FP16 compiler failure applies to the Windows driver family.
-    if (features.shader_float16_int8.shaderFloat16 && is_intel_windows) {
+    // LICHII_INTEL_FP16=1 keeps FP16 all the same, to time it.
+    const bool keep_fp16 = VideoCommon::LichiiTune::EnvInt("LICHII_INTEL_FP16", 0) != 0;
+    if (features.shader_float16_int8.shaderFloat16 && is_intel_windows && keep_fp16) {
+        LOG_WARNING(Render_Vulkan, "Intel GPU FP16 kept: LICHII_INTEL_FP16");
+    } else if (features.shader_float16_int8.shaderFloat16 && is_intel_windows) {
         LOG_WARNING(Render_Vulkan, "{}",
                     "Intel GPU FP16 disabled for the Astral Chain workaround");
         features.shader_float16_int8.shaderFloat16 = false;

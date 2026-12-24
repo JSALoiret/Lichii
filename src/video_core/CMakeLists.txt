@@ -121,12 +121,15 @@ add_library(video_core STATIC
     front_qmd.h
     gpu.cpp
     gpu.h
+    gpu_frame_time.h
     gpu_timestamp.h
     gpu_split.cpp
     gpu_split.h
     lichii_tune.h
     gpu_thread.cpp
     gpu_thread.h
+    gpu_trace/hidden_window.cpp
+    gpu_trace/hidden_window.h
     gpu_trace/map_log.h
     gpu_trace/recorder.cpp
     gpu_trace/recorder.h

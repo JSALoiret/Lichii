@@ -593,6 +593,15 @@ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
     return out;
 }
 
+std::vector<VideoCommon::GpuFrameTime> RendererVulkan::TakeFrameTimes() {
+    if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
+        std::vector<VideoCommon::GpuFrameTime> lent;
+        VideoCommon::GpuSplit::Get().LendRender([&] { lent = TakeFrameTimes(); });
+        return lent;
+    }
+    return scheduler.TakeFrameTimes();
+}
+
 void RendererVulkan::RenderAppletCaptureLayer(
     std::span<const Tegra::FramebufferConfig> framebuffers) {
     const auto capture_layers = Tegra::FilterLayerStack(

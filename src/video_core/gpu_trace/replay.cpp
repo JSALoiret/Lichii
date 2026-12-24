@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <limits>
+#include <numeric>
 #include <thread>
 #include <memory>
 #include <unordered_map>
@@ -28,11 +30,13 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/gpu.h"
+#include "video_core/gpu_trace/hidden_window.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu_trace/replay.h"
 #include "video_core/gpu_trace/state.h"
 #include "video_core/gpu_trace/trace_file.h"
 #include "video_core/host1x/host1x.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2.h"
 #include "video_core/rasterizer_interface.h"
@@ -46,10 +50,18 @@ class HeadlessContext final : public Core::Frontend::GraphicsContext {};
 
 class HeadlessWindow final : public Core::Frontend::EmuWindow {
 public:
+#ifdef _WIN32
+    HeadlessWindow(u32 width, u32 height) : hidden{width, height} {
+        window_info.type = Core::Frontend::WindowSystemType::Windows;
+        window_info.render_surface = hidden.Handle();
+        UpdateCurrentFramebufferLayout(width, height);
+    }
+#else
     HeadlessWindow(u32 width, u32 height) {
         window_info.type = Core::Frontend::WindowSystemType::Headless;
         UpdateCurrentFramebufferLayout(width, height);
     }
+#endif
 
     std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
         return std::make_unique<HeadlessContext>();
@@ -58,6 +70,11 @@ public:
     bool IsShown() const override {
         return true;
     }
+
+#ifdef _WIN32
+private:
+    HiddenWindow hidden;
+#endif
 };
 
 struct HashKey {
@@ -68,6 +85,23 @@ struct HashKey {
 
 std::string HashString(const Hash& hash) {
     return fmt::format("{:016x}{:016x}", hash[1], hash[0]);
+}
+
+double Rounded(double ms) {
+    return std::round(ms * 1000.0) / 1000.0;
+}
+
+/// Of at least one value.
+nlohmann::json Averages(std::vector<double> values) {
+    std::ranges::sort(values);
+    const auto at = [&values](double share) {
+        return Rounded(
+            values[static_cast<size_t>(std::lround(share * static_cast<double>(values.size() - 1)))]);
+    };
+    const double sum = std::accumulate(values.begin(), values.end(), 0.0);
+    return {{"mean", Rounded(sum / static_cast<double>(values.size()))},
+            {"median", at(0.5)},
+            {"p95", at(0.95)}};
 }
 
 template <typename T>
@@ -116,6 +150,8 @@ private:
     bool ReadSnapshot(std::string& error);
     bool BringUp(std::string& error);
     bool Stream(std::string& error);
+    /// The bench's averages; what each present cost goes to `frames`.
+    bool TakeBench(nlohmann::json& bench, std::string& error);
     void Shutdown();
 
     bool ApplyBlob(const Record& record, std::string& error);
@@ -166,6 +202,9 @@ bool Replayer::Run(std::string& error) {
         return false;
     }
     nlohmann::json summary;
+    if (options.bench && !TakeBench(summary["bench"], error)) {
+        return false;
+    }
     summary["trace"] = options.trace.filename().string();
     summary["program_id"] = fmt::format("{:016X}", program_id);
     summary["renderer"] = system.GPU().Renderer().GetDeviceVendor();
@@ -176,6 +215,48 @@ bool Replayer::Run(std::string& error) {
         error = "can't write frames.json";
         return false;
     }
+    return true;
+}
+
+bool Replayer::TakeBench(nlohmann::json& bench, std::string& error) {
+    std::promise<std::vector<GpuFrameTime>> taken;
+    system.GPU().RunInOrder(
+        [this, &taken] { taken.set_value(system.GPU().Renderer().TakeFrameTimes()); });
+    const std::vector<GpuFrameTime> times = taken.get_future().get();
+    if (times.size() != presents) {
+        // A fence nothing reached: its present never came.
+        LOG_WARNING(HW_GPU, "Replay bench: {} of {} presents were composited", times.size(),
+                    presents);
+    }
+    std::vector<double> gpu_ms;
+    std::vector<double> interval_ms;
+    u64 submissions = 0;
+    for (size_t i = 0; i < times.size(); ++i) {
+        const GpuFrameTime& time = times[i];
+        frames.push_back({{"index", i},
+                          {"gpu_ms", Rounded(time.busy_ms)},
+                          {"interval_ms", Rounded(time.interval_ms)},
+                          {"submissions", time.submissions}});
+        if (i >= options.bench_first) {
+            gpu_ms.push_back(time.busy_ms);
+            interval_ms.push_back(time.interval_ms);
+            submissions += time.submissions;
+        }
+    }
+    if (gpu_ms.empty()) {
+        error = fmt::format("nothing to time: {} presents, the first {} left out", times.size(),
+                            options.bench_first);
+        return false;
+    }
+    const double timed = static_cast<double>(gpu_ms.size());
+    bench = {
+        {"first", options.bench_first},
+        {"presents", gpu_ms.size()},
+        {"gpu_ms", Averages(gpu_ms)},
+        {"interval_ms", Averages(interval_ms)},
+        {"submissions", Rounded(static_cast<double>(submissions) / timed)},
+    };
+    LOG_INFO(HW_GPU, "Replay bench: {}", bench.dump());
     return true;
 }
 
@@ -274,6 +355,13 @@ bool Replayer::BringUp(std::string& error) {
     Settings::values.memory_layout_mode.SetValue(
         static_cast<Settings::MemoryLayout>(config.value("memory_layout", 0)));
     Settings::values.resolution_setup.SetValue(Settings::ResolutionSetup::Res1X);
+    // No draw is left out while its shader is built: two replays do the same work.
+    Settings::values.use_asynchronous_shaders.SetValue(false);
+    Settings::values.native_async_draws.SetValue(Settings::NativeAsyncDraws::Wait);
+    if (options.bench) {
+        Settings::values.vsync_mode.SetValue(Settings::VSyncMode::Immediate);
+        LichiiTune::time_frames = true;
+    }
     Settings::SetCurrentProgramID(program_id);
     Settings::SetCurrentProgramIsSwitch2(switch2);
 
@@ -284,6 +372,7 @@ bool Replayer::BringUp(std::string& error) {
     Tegra::g_nx2_ampere = switch2;
     Service::Nvidia::Devices::g_nx2_driver = switch2;
 
+    Settings::LogSettings();
     system.Initialize();
     window = std::make_unique<HeadlessWindow>(config.value("width", 1920u),
                                               config.value("height", 1080u));
@@ -510,7 +599,10 @@ bool Replayer::Present(const Record& record, std::string& error) {
         nv_fences.push_back({fence.id, fence.value});
     }
     if (width == 0 || height == 0) {
-        system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
+        // The bench gets a time per composite: only those it counts.
+        if (!options.bench) {
+            system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
+        }
         return true;
     }
 
@@ -522,18 +614,20 @@ bool Replayer::Present(const Record& record, std::string& error) {
             return false;
         }
     }
-    const bool bench = options.bench_interval != 0;
-    if (bench && presents % options.bench_interval != 0) {
+    // A composite runs at the GPU thread's next tick, which can come before commands still
+    // queued: let those finish first, as they had when the present was recorded. The bench leaves
+    // that to the fences, to keep the GPU thread as busy as a game does.
+    if (!options.bench || nv_fences.empty()) {
+        std::promise<void> drained;
+        system.GPU().RunInOrder([&drained] { drained.set_value(); });
+        drained.get_future().wait();
+    }
+    if (options.bench) {
         system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
         ++presents;
-        stop = stop || (options.max_frames != 0 && presents >= options.max_frames);
+        stop = options.max_frames != 0 && presents >= options.max_frames;
         return true;
     }
-    // A composite runs at the GPU thread's next tick, which can come before commands still
-    // queued: let those finish first, as they had when the present was recorded.
-    std::promise<void> drained;
-    system.GPU().RunInOrder([&drained] { drained.set_value(); });
-    drained.get_future().wait();
 
     std::vector<u8> pixels(size_t{width} * height * 4);
     std::promise<bool> captured;
@@ -547,19 +641,6 @@ bool Replayer::Present(const Record& record, std::string& error) {
         return false;
     }
     const auto now = Clock::now();
-    if (bench) {
-        if (presents != 0) {
-            const double ms = std::chrono::duration<double, std::milli>(now - last_frame).count() /
-                              options.bench_interval;
-            frames.push_back({{"index", presents}, {"ms", ms}});
-            LOG_INFO(HW_GPU, "Replay bench: presents {} to {}: {:.3f} ms each",
-                     presents - options.bench_interval, presents, ms);
-        }
-        last_frame = Clock::now();
-        ++presents;
-        stop = stop || (options.max_frames != 0 && presents >= options.max_frames);
-        return true;
-    }
     for (size_t i = 0; i < pixels.size(); i += 4) {
         std::swap(pixels[i], pixels[i + 2]);
     }

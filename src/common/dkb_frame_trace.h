@@ -30,6 +30,16 @@ inline bool GpuSitesEnabled() {
     return enabled;
 }
 
+/// Time between two sampled frames: a second, or LICHII_TRACE_PERIOD_MS for a replay, which lasts a
+/// few seconds.
+inline std::chrono::milliseconds SamplePeriod() {
+    static const std::chrono::milliseconds period = [] {
+        const char* const value = std::getenv("LICHII_TRACE_PERIOD_MS");
+        return std::chrono::milliseconds{value != nullptr ? std::atoi(value) : 1000};
+    }();
+    return period;
+}
+
 struct RateLimit {
     std::chrono::steady_clock::time_point next{};
 
@@ -37,7 +47,7 @@ struct RateLimit {
         if (now < next) {
             return false;
         }
-        next = now + std::chrono::seconds{1};
+        next = now + SamplePeriod();
         return true;
     }
 };

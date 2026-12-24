@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -80,6 +81,7 @@
 // windows.h needs to be included before shellapi.h
 #include <windows.h>
 #include <shellapi.h>
+#undef LoadString
 #include "common/windows/crash_handler.h"
 #include "common/windows/timer_resolution.h"
 #endif
@@ -485,9 +487,49 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
     return result.ok;
 }
 
+/// Gives a setting, by its name in the settings file, a value written as it is there.
+static bool SetSetting(std::string_view label, const std::string& value) {
+    for (const auto& [category, settings] : Settings::values.linkage.by_category) {
+        for (auto* const setting : settings) {
+            if (setting->GetLabel() == label) {
+                setting->LoadString(value);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Reads the renderer settings of a settings file, qt-config.ini for one, which stays as it is.
+static bool LoadRendererSettings(const std::filesystem::path& path) {
+    std::ifstream file{path};
+    if (!file) {
+        return false;
+    }
+    std::map<std::string, std::string> entries;
+    bool renderer = false;
+    for (std::string line; std::getline(file, line);) {
+        line = Common::StripSpaces(line);
+        if (line.starts_with('[')) {
+            renderer = line == "[Renderer]";
+        } else if (const auto equals = line.find('='); renderer && equals != std::string::npos) {
+            entries[line.substr(0, equals)] = Common::StripQuotes(line.substr(equals + 1));
+        }
+    }
+    for (const auto& [label, value] : entries) {
+        // "name\default" tells whether the setting has its default value.
+        const auto is_default = entries.find(label + "\\default");
+        if (is_default == entries.end() || is_default->second != "true") {
+            SetSetting(label, value);
+        }
+    }
+    return true;
+}
+
 /// GPU trace replay (docs/nx2/gpu-trace.md):
 ///   eden-cli --replay <trace> --out <dir> [--frames N] [--device N] [--gpu-accuracy low|high]
-///                     [--render-thread on|off]
+///                     [--render-thread on|off] [--settings <ini>] [--set <name>=<value>]...
+///                     [--bench <presents left out of the averages>]
 ///                     [--record <trace> --record-from <present> --record-presents N]
 ///   eden-cli --gpu-trace-sample <trace>: writes the synthetic trace.
 ///   eden-cli --gpu-trace-sample-draws <trace>: writes the synthetic trace of 3D draws.
@@ -517,7 +559,21 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
         } else if (argument == "--frames" && has_value) {
             options.max_frames = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (argument == "--bench" && has_value) {
-            options.bench_interval = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+            options.bench = true;
+            options.bench_first = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (argument == "--settings" && has_value) {
+            if (!LoadRendererSettings(Common::FS::ToU8String(argv[++i]))) {
+                LOG_ERROR(Frontend, "Replay: can't read the settings {}", argv[i]);
+                return false;
+            }
+        } else if (argument == "--set" && has_value) {
+            const std::string_view setting{argv[++i]};
+            const auto equals = setting.find('=');
+            if (equals == std::string_view::npos ||
+                !SetSetting(setting.substr(0, equals), std::string{setting.substr(equals + 1)})) {
+                LOG_ERROR(Frontend, "Replay: no such setting: {}", setting);
+                return false;
+            }
         } else if (argument == "--record" && has_value) {
             options.record = Common::FS::ToU8String(argv[++i]);
         } else if (argument == "--record-from" && has_value) {
@@ -541,11 +597,14 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
     }
     if (options.trace.empty() || options.out.empty()) {
         fmt::print(stderr, "usage: --replay <trace> --out <dir> [--frames N] [--device N] "
-                           "[--gpu-accuracy low|high] [--render-thread on|off]\n");
+                           "[--gpu-accuracy low|high] [--render-thread on|off] "
+                           "[--settings <ini>] [--set <name>=<value>]... [--bench N]\n");
         return false;
     }
     std::string error;
     if (!GpuTrace::Replay(system, options, error)) {
+        // Windows shows no console output of a program without a console: the log keeps it.
+        LOG_ERROR(Frontend, "Replay failed: {}", error);
         fmt::print(stderr, "replay failed: {}\n", error);
         return false;
     }
