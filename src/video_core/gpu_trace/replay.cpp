@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -11,6 +12,7 @@
 #include <numeric>
 #include <thread>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -161,6 +163,10 @@ private:
     void InvalidateDevice(u64 physical, u64 size);
     bool Submit(const Record& record, std::string& error);
     bool Present(const Record& record, std::string& error);
+    /// Asks the renderer for the pixels of the next composite.
+    void ArmCapture();
+    /// After present `index` was composited, on the thread that did: writes its image.
+    void TakeCapture(u32 index);
     Tegra::MemoryManager* AddressSpace(u32 id);
     void MapGmmu(const GmmuMapRecord& map);
     void MapSmmu(const SmmuMapRecord& map);
@@ -188,6 +194,12 @@ private:
     /// Physical page -> the device pages that show it.
     std::unordered_map<u64, std::vector<u64>> device_pages;
 
+    std::vector<u8> capture;
+    u32 capture_width = 0;
+    u32 capture_height = 0;
+    std::mutex capture_mutex;
+    std::condition_variable captured;
+    bool capture_failed = false;
     nlohmann::json frames = nlohmann::json::array();
     Clock::time_point last_frame;
     u32 presents = 0;
@@ -615,10 +627,7 @@ bool Replayer::Present(const Record& record, std::string& error) {
         nv_fences.push_back({fence.id, fence.value});
     }
     if (width == 0 || height == 0) {
-        // The bench gets a time per composite: only those it counts.
-        if (!options.bench) {
-            system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
-        }
+        // The bench gets a time per composite, the others an image: only those counted.
         return true;
     }
 
@@ -631,9 +640,9 @@ bool Replayer::Present(const Record& record, std::string& error) {
         }
     }
     // A composite runs at the GPU thread's next tick, which can come before commands still
-    // queued: let those finish first, as they had when the present was recorded. The bench leaves
-    // that to the fences, to keep the GPU thread as busy as a game does.
-    if (!options.bench || nv_fences.empty()) {
+    // queued: let those finish first, as they had when the present was recorded. A present with
+    // fences leaves that to them.
+    if (nv_fences.empty()) {
         std::promise<void> drained;
         system.GPU().RunInOrder([&drained] { drained.set_value(); });
         drained.get_future().wait();
@@ -645,51 +654,64 @@ bool Replayer::Present(const Record& record, std::string& error) {
         return true;
     }
 
-    std::vector<u8> pixels(size_t{width} * height * 4);
-    std::promise<bool> captured;
-    auto done = captured.get_future();
+    // Nothing waits for the capture here: what reaches the present's fences can come later in the
+    // trace. The renderer captures each composite for the request made before it.
+    if (presents == 0) {
+        capture_width = width;
+        capture_height = height;
+        capture.resize(size_t{width} * height * 4);
+        ArmCapture();
+    } else if (width != capture_width || height != capture_height) {
+        LOG_WARNING(HW_GPU, "GPU trace: present {} is {}x{}, captured at {}x{}", presents, width,
+                    height, capture_width, capture_height);
+    }
+    system.GPU().RequestComposite(std::move(configs), std::move(nv_fences),
+                                  [this, index = presents] { TakeCapture(index); });
+    ++presents;
+    stop = options.max_frames != 0 && presents >= options.max_frames;
+    return true;
+}
+
+void Replayer::ArmCapture() {
     system.GPU().Renderer().RequestScreenshot(
-        pixels.data(), [&captured](bool) { captured.set_value(true); },
-        Layout::DefaultFrameLayout(width, height));
-    system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
-    if (done.wait_for(std::chrono::seconds{120}) != std::future_status::ready) {
-        error = fmt::format("present {} was never composited", presents);
-        return false;
-    }
+        capture.data(), [](bool) {}, Layout::DefaultFrameLayout(capture_width, capture_height));
+}
+
+void Replayer::TakeCapture(u32 index) {
     const auto now = Clock::now();
-    for (size_t i = 0; i < pixels.size(); i += 4) {
-        std::swap(pixels[i], pixels[i + 2]);
+    for (size_t i = 0; i < capture.size(); i += 4) {
+        std::swap(capture[i], capture[i + 2]);
     }
-    const std::string name = fmt::format("frame-{:04}.png", presents);
-    const auto path = options.out / name;
+    const std::string name = fmt::format("frame-{:04}.png", index);
     std::vector<u8> png;
     const auto append = [](void* context, void* data, int size) {
         auto& out = *static_cast<std::vector<u8>*>(context);
         const auto* bytes = static_cast<const u8*>(data);
         out.insert(out.end(), bytes, bytes + size);
     };
-    std::ofstream file{path, std::ios::binary};
-    if (stbi_write_png_to_func(append, &png, static_cast<int>(width), static_cast<int>(height), 4,
-                               pixels.data(), static_cast<int>(width * 4)) == 0 ||
-        !file.write(reinterpret_cast<const char*>(png.data()),
-                    static_cast<std::streamsize>(png.size()))) {
-        error = "can't write " + path.string();
-        return false;
-    }
-    frames.push_back({
-        {"index", presents},
+    std::ofstream file{options.out / name, std::ios::binary};
+    const bool written =
+        stbi_write_png_to_func(append, &png, static_cast<int>(capture_width),
+                               static_cast<int>(capture_height), 4, capture.data(),
+                               static_cast<int>(capture_width * 4)) != 0 &&
+        static_cast<bool>(file.write(reinterpret_cast<const char*>(png.data()),
+                                     static_cast<std::streamsize>(png.size())));
+    nlohmann::json frame = {
+        {"index", index},
         {"file", name},
-        {"width", width},
-        {"height", height},
-        {"hash", HashString(HashBytes(pixels))},
+        {"width", capture_width},
+        {"height", capture_height},
+        {"hash", HashString(HashBytes(capture))},
         {"ms", std::chrono::duration<double, std::milli>(now - last_frame).count()},
-    });
+    };
     last_frame = now;
-    ++presents;
-    if (options.max_frames != 0 && presents >= options.max_frames) {
-        stop = true;
+    ArmCapture();
+    {
+        std::scoped_lock lock{capture_mutex};
+        frames.push_back(std::move(frame));
+        capture_failed |= !written;
     }
-    return true;
+    captured.notify_all();
 }
 
 bool Replayer::Stream(std::string& error) {
@@ -808,6 +830,26 @@ bool Replayer::Stream(std::string& error) {
     if (!gpu.WaitForIdle()) {
         error = "GPU sync request failed while replaying";
         return false;
+    }
+    if (!options.bench) {
+        std::unique_lock lock{capture_mutex};
+        for (size_t seen = 0; frames.size() < presents; seen = frames.size()) {
+            // As long as images come.
+            captured.wait_for(lock, std::chrono::seconds{20},
+                              [this, &seen] { return frames.size() > seen; });
+            if (frames.size() == seen) {
+                break;
+            }
+        }
+        if (frames.size() < presents) {
+            // Fences of the last presents that the trace ends before.
+            LOG_WARNING(HW_GPU, "GPU trace: {} of {} presents were composited", frames.size(),
+                        presents);
+        }
+        if (capture_failed) {
+            error = "can't write the images";
+            return false;
+        }
     }
     if (!options.record.empty()) {
         // The recorder ends at the GPU thread's next command.
