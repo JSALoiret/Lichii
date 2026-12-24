@@ -379,6 +379,11 @@ public:
     Id decrement_cas_shared{};
     Id decrement_cas_ssbo{};
     Id f32_add_cas{};
+    /// Storage float32 atomic adds use OpAtomicFAddEXT (Profile::support_float32_atomic_add).
+    bool native_f32_atomic_add{};
+    /// OpAtomicFAddEXT, which Sirit lacks: emitted as OpAtomicFMaxEXT (the same words) and
+    /// rewritten after assembly (RewriteOpcodes).
+    [[nodiscard]] Id AtomicAddF32(Id pointer, Id value);
     Id f16x2_add_cas{};
     Id f16x2_min_cas{};
     Id f16x2_max_cas{};

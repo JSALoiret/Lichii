@@ -389,6 +389,12 @@ Id EmitStorageAtomicExchange32x2(EmitContext& ctx, const IR::Value& binding,
 
 Id EmitStorageAtomicAddF32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
                            Id value) {
+    if (ctx.native_f32_atomic_add) {
+        return ctx.AtomicAddF32(StoragePointer(ctx, ctx.storage_types.F32,
+                                               &StorageDefinitions::F32, binding, offset,
+                                               sizeof(f32)),
+                                value);
+    }
     const Id ssbo{ctx.ssbos[binding.U32()].U32};
     const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
     return ctx.OpFunctionCall(ctx.F32[1], ctx.f32_add_cas, base_index, value, ssbo);

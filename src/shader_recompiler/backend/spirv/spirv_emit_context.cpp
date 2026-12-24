@@ -1714,6 +1714,13 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                     TypeFunction(type, U64, type))};
         const Id addr{OpFunctionParameter(U64)};
         const Id value{OpFunctionParameter(type)};
+        if (kind == AddF32 && native_f32_atomic_add) {
+            OpReturnValue(define_body(
+                &StorageDefinitions::F32, addr, storage_types.F32, 2, type, ConstantNull(type),
+                Routing::Write, [&](Id pointer, Id, Id) { return AtomicAddF32(pointer, value); }));
+            OpFunctionEnd();
+            return func_id;
+        }
         const bool calls_cas_loop{kind == Inc || kind == Dec || kind == AddF32};
         OpReturnValue(define_body(
             &StorageDefinitions::U32, addr, storage_types.U32, 2, type, ConstantNull(type),
@@ -2070,6 +2077,13 @@ void EmitContext::DefineConstantBufferIndirectFunctions(const Info& info) {
     }
 }
 
+Id EmitContext::AtomicAddF32(Id pointer, Id value) {
+    const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
+    const Id result{OpAtomicFMax(F32[1], pointer, scope, u32_zero_value, value)};
+    opcode_rewrites.emplace_back(result.value, spv::Op::OpAtomicFAddEXT);
+    return result;
+}
+
 void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     if (info.storage_buffers_descriptors.empty()) {
         return;
@@ -2079,6 +2093,14 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     IR::Type used_types{profile.support_descriptor_aliasing ? info.used_storage_buffer_types
                                                             : IR::Type::U32};
     used_types |= IR::Type::U32;
+    // Float32 atomic adds on an aliased float view of the buffers, in hardware.
+    native_f32_atomic_add = info.uses_atomic_f32_add && profile.support_float32_atomic_add &&
+                            profile.support_descriptor_aliasing;
+    if (native_f32_atomic_add) {
+        used_types |= IR::Type::F32;
+        AddExtension("SPV_EXT_shader_atomic_float_add");
+        AddCapability(spv::Capability::AtomicFloat32AddEXT);
+    }
     if (profile.support_int8 && profile.support_storage_buffer_8bit &&
         True(used_types & IR::Type::U8)) {
         DefineSsbos(*this, storage_types.U8, &StorageDefinitions::U8, info, binding, U8,
@@ -2131,7 +2153,7 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
         decrement_cas_ssbo = CasLoop(*this, Operation::Decrement, storage_types.U32.array,
                                      storage_types.U32.element, U32[1], spv::Scope::Device);
     }
-    if (info.uses_atomic_f32_add) {
+    if (info.uses_atomic_f32_add && !native_f32_atomic_add) {
         f32_add_cas = CasLoop(*this, Operation::FPAdd, storage_types.U32.array,
                               storage_types.U32.element, F32[1], spv::Scope::Device);
     }

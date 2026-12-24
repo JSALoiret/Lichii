@@ -13,6 +13,7 @@
 #include "common/settings.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/gpu_split.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -523,8 +524,18 @@ void BufferArena::Exec(const OutsideBody& body, std::span<const u8>) {
     scheduler.RequestOutsideRenderPassOperationContext(body.location);
 }
 
+/// LICHII_BUF_BATCH_PLAIN=1 (from Lichii-arc): in-order copies with barriers go through the upload
+/// batch, where consecutive copies without a hazard between them (UploadBatch::CanAdd) share one
+/// barrier before and one after instead of two each. The batch is recorded before any other
+/// command and before the submission, so the copies keep their order and their tick.
+static bool BatchPlainCopies() {
+    static const bool enabled = VideoCommon::LichiiTune::EnvInt("LICHII_BUF_BATCH_PLAIN", 0) != 0;
+    return enabled;
+}
+
 void BufferArena::Exec(const CopyBody& body, std::span<const VkBufferCopy> span) {
-    if (body.mode == CopyMode::Batched) {
+    if (body.mode == CopyMode::Batched ||
+        (body.mode == CopyMode::Plain && body.barrier && !span.empty() && BatchPlainCopies())) {
         scheduler.RecordUpload(body.src, body.dst, span);
         return;
     }

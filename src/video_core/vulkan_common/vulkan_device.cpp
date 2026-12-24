@@ -2271,6 +2271,18 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.shader_atomic_int64, features.shader_atomic_int64,
                                        VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
 
+    // VK_EXT_shader_atomic_float: storage buffer float32 atomic add in hardware instead of a
+    // compare-exchange loop (from Fritchii-Intel-Fixes). LICHII_FLOAT_ATOMICS=1, Intel only.
+    const bool float_atomics = extensions.shader_atomic_float &&
+                               properties.properties.vendorID == 0x8086 &&
+                               features.shader_atomic_float.shaderBufferFloat32AtomicAdd;
+    extensions.shader_atomic_float =
+        float_atomics && VideoCommon::LichiiTune::EnvInt("LICHII_FLOAT_ATOMICS", 0) != 0;
+    LOG_INFO(Render_Vulkan, "Float32 storage atomic add: hardware {}, used {}", float_atomics,
+             extensions.shader_atomic_float);
+    RemoveExtensionFeatureIfUnsuitable(extensions.shader_atomic_float, features.shader_atomic_float,
+                                       VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+
     // VK_EXT_shader_demote_to_helper_invocation
     extensions.shader_demote_to_helper_invocation =
         features.shader_demote_to_helper_invocation.shaderDemoteToHelperInvocation;
