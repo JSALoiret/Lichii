@@ -8,6 +8,7 @@
 #include <bit>
 #include <climits>
 #include <cstdlib>
+#include <map>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -1316,6 +1317,232 @@ const EmitContext::GlobalMemoryFunctions& EmitContext::GlobalMemoryFunctionsOf(
     return global_memory_functions[route == global_memory_route.end() ? 0 : route->second + 1];
 }
 
+namespace {
+/// Numbers IR values so that two instructions computing the same value get the same number, which
+/// the guest's repeated address computations need (the translator does not merge them).
+class ValueNumbers {
+public:
+    u32 Number(const IR::Value& unresolved) {
+        const IR::Value value{unresolved.Resolve()};
+        if (value.IsImmediate()) {
+            switch (value.Type()) {
+            case IR::Type::U1:
+                return Key({~u64{0}, 1, value.U1() ? u64{1} : u64{0}});
+            case IR::Type::U32:
+                return Key({~u64{0}, 32, value.U32()});
+            case IR::Type::U64:
+                return Key({~u64{0}, 64, value.U64()});
+            default:
+                return next++;
+            }
+        }
+        const IR::Inst* const inst{value.InstRecursive()};
+        if (const auto it{numbers.find(inst)}; it != numbers.end()) {
+            return it->second;
+        }
+        u32 number{};
+        if (IsPure(inst->GetOpcode())) {
+            std::vector<u64> key{static_cast<u64>(inst->GetOpcode()), inst->Flags<u32>()};
+            for (size_t index = 0; index < inst->NumArgs(); ++index) {
+                key.push_back(Number(inst->Arg(index)));
+            }
+            number = Key(std::move(key));
+        } else {
+            number = next++;
+        }
+        numbers.emplace(inst, number);
+        return number;
+    }
+
+private:
+    static bool IsPure(IR::Opcode opcode) {
+        switch (opcode) {
+        case IR::Opcode::GetCbufU32:
+        case IR::Opcode::GetCbufU32x2:
+        case IR::Opcode::CompositeConstructU32x2:
+        case IR::Opcode::CompositeExtractU32x2:
+        case IR::Opcode::PackUint2x32:
+        case IR::Opcode::UnpackUint2x32:
+        case IR::Opcode::GetCarryFromOp:
+        case IR::Opcode::IAdd32:
+        case IR::Opcode::IAdd64:
+        case IR::Opcode::ISub32:
+        case IR::Opcode::ISub64:
+        case IR::Opcode::IMul32:
+        case IR::Opcode::INeg32:
+        case IR::Opcode::INeg64:
+        case IR::Opcode::ShiftLeftLogical32:
+        case IR::Opcode::ShiftLeftLogical64:
+        case IR::Opcode::ShiftRightLogical32:
+        case IR::Opcode::ShiftRightLogical64:
+        case IR::Opcode::ShiftRightArithmetic32:
+        case IR::Opcode::ShiftRightArithmetic64:
+        case IR::Opcode::BitwiseAnd32:
+        case IR::Opcode::BitwiseOr32:
+        case IR::Opcode::BitwiseXor32:
+        case IR::Opcode::BitwiseNot32:
+        case IR::Opcode::BitFieldInsert:
+        case IR::Opcode::BitFieldUExtract:
+        case IR::Opcode::BitFieldSExtract:
+        case IR::Opcode::SelectU32:
+        case IR::Opcode::SelectU64:
+        case IR::Opcode::ConvertU64U32:
+        case IR::Opcode::ConvertU32U64:
+        case IR::Opcode::IEqual:
+        case IR::Opcode::INotEqual:
+        case IR::Opcode::ULessThan:
+        case IR::Opcode::UGreaterThanEqual:
+        case IR::Opcode::LogicalNot:
+        case IR::Opcode::LogicalAnd:
+        case IR::Opcode::LogicalOr:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    u32 Key(std::vector<u64> key) {
+        const auto [it, is_new]{keys.try_emplace(std::move(key), next)};
+        if (is_new) {
+            ++next;
+        }
+        return it->second;
+    }
+
+    u32 next{};
+    std::map<std::vector<u64>, u32> keys;
+    std::unordered_map<const IR::Inst*, u32> numbers;
+};
+} // Anonymous namespace
+
+void EmitContext::FindGlobalLoadGroups(const IR::Program& program) {
+    constexpr s64 MAX_DISTANCE{64};
+    constexpr u32 MAX_WORDS{16};
+    struct Open {
+        u32 base;
+        u32 route;
+        s64 first;
+        const IR::Inst* leader;
+        std::vector<GlobalLoad> loads;
+        std::vector<std::pair<const IR::Inst*, u32>> members;
+        u32 words;
+    };
+    ValueNumbers numbers;
+    u32 most_words{};
+    const auto close{[&](std::vector<Open>& open) {
+        for (Open& group : open) {
+            if (group.members.size() < 2) {
+                continue;
+            }
+            const auto same{std::ranges::find_if(global_load_functions, [&](const auto& function) {
+                return function.route == group.route && function.loads == group.loads;
+            })};
+            const u32 function{
+                static_cast<u32>(std::distance(global_load_functions.begin(), same))};
+            if (same == global_load_functions.end()) {
+                global_load_functions.push_back({group.route, group.loads});
+            }
+            global_load_leaders.emplace(group.leader, static_cast<u32>(global_load_groups.size()));
+            global_load_groups.push_back({function, std::move(group.members)});
+            most_words = (std::max)(most_words, group.words);
+        }
+        open.clear();
+    }};
+    for (const IR::Block* const block : program.blocks) {
+        std::vector<Open> open;
+        for (const IR::Inst& inst : block->Instructions()) {
+            u32 words{};
+            switch (inst.GetOpcode()) {
+            case IR::Opcode::LoadGlobal32:
+                words = 1;
+                break;
+            case IR::Opcode::LoadGlobal64:
+                words = 2;
+                break;
+            case IR::Opcode::LoadGlobal128:
+                words = 4;
+                break;
+            default:
+                // A load may only move up past instructions that write nothing.
+                if (inst.MayHaveSideEffects()) {
+                    close(open);
+                }
+                continue;
+            }
+            IR::Value base{inst.Arg(0).Resolve()};
+            s64 offset{};
+            while (!base.IsImmediate() && base.InstRecursive()->GetOpcode() == IR::Opcode::IAdd64) {
+                const IR::Value left{base.InstRecursive()->Arg(0).Resolve()};
+                const IR::Value right{base.InstRecursive()->Arg(1).Resolve()};
+                if (!right.IsImmediate()) {
+                    break;
+                }
+                offset += static_cast<s64>(right.U64());
+                base = left;
+            }
+            const auto found_route{global_memory_route.find(&inst)};
+            const u32 route{found_route == global_memory_route.end() ? 0 : found_route->second + 1};
+            const u32 number{numbers.Number(base)};
+            const auto group{std::ranges::find_if(open, [&](const Open& other) {
+                return other.base == number && other.route == route &&
+                       offset - other.first < MAX_DISTANCE && other.first - offset < MAX_DISTANCE &&
+                       other.words + words <= MAX_WORDS;
+            })};
+            if (group == open.end()) {
+                open.push_back({number, route, offset, &inst, {{0, words}}, {{&inst, 0U}}, words});
+                continue;
+            }
+            const GlobalLoad load{static_cast<s32>(offset - group->first), words};
+            u32 word{};
+            size_t index{};
+            for (; index < group->loads.size() && group->loads[index] != load; ++index) {
+                word += group->loads[index].words;
+            }
+            if (index == group->loads.size()) {
+                group->loads.push_back(load);
+                group->words += words;
+            }
+            group->members.emplace_back(&inst, word);
+        }
+        close(open);
+    }
+    const Id private_word{TypePointer(spv::StorageClass::Private, U32[1])};
+    for (u32 word = 0; word < most_words; ++word) {
+        global_load_words.push_back(AddGlobalVariable(private_word, spv::StorageClass::Private));
+        interfaces.push_back(global_load_words.back());
+    }
+}
+
+Id EmitContext::GroupedGlobalLoad(const IR::Inst& inst, Id address) {
+    if (const auto leader{global_load_leaders.find(&inst)}; leader != global_load_leaders.end()) {
+        const GlobalLoadGroup& group{global_load_groups[leader->second]};
+        const GlobalLoadFunction& function{global_load_functions[group.function]};
+        u32 num_words{};
+        for (const GlobalLoad& load : function.loads) {
+            num_words += load.words;
+        }
+        for (u32 word = 0; word < num_words; ++word) {
+            OpStore(global_load_words[word], u32_zero_value); // no buffer holds the address
+        }
+        OpFunctionCall(void_id, function.id, address);
+        std::vector<Id> words;
+        for (u32 word = 0; word < num_words; ++word) {
+            words.push_back(OpLoad(U32[1], global_load_words[word]));
+        }
+        for (const auto& [member, first] : group.loads) {
+            const u32 count{member->GetOpcode() == IR::Opcode::LoadGlobal32   ? 1U
+                            : member->GetOpcode() == IR::Opcode::LoadGlobal64 ? 2U
+                                                                              : 4U};
+            global_load_values.emplace(
+                member, count == 1 ? words[first]
+                                   : OpCompositeConstruct(
+                                         U32[count], std::span<const Id>{words}.subspan(first, count)));
+        }
+    }
+    const auto value{global_load_values.find(&inst)};
+    return value == global_load_values.end() ? Id{} : value->second;
+}
+
 /// Defines the functions that route global memory accesses and atomics to the storage buffer
 /// holding the address at run time.
 void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
@@ -1697,6 +1924,38 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         OpFunctionEnd();
         return func_id;
     }};
+    // LICHII_ROUTE32 +8: one search for the loads from the same base.
+    if (route32 && (route32_mask & 8) != 0) {
+        FindGlobalLoadGroups(program);
+    }
+    const auto define_grouped_load{[&](const GlobalLoadFunction& function) {
+        const Id func_id{OpFunction(void_id, spv::FunctionControlMask::MaskNone,
+                                    TypeFunction(void_id, U64))};
+        const Id addr{OpFunctionParameter(U64)};
+        // Shift 0: the callback gets the byte offset.
+        define_body(&StorageDefinitions::U32, addr, storage_types.U32, 0, void_id, Id{},
+                    Routing::Load, [&](Id, Id ssbo_id, Id byte_offset) {
+                        u32 word{};
+                        for (const GlobalLoad& load : function.loads) {
+                            const Id offset{
+                                load.offset == 0
+                                    ? byte_offset
+                                    : OpIAdd(U32[1], byte_offset,
+                                             Const(static_cast<u32>(load.offset)))};
+                            const Id first{OpShiftRightLogical(U32[1], offset, Const(2U))};
+                            for (u32 i = 0; i < load.words; ++i) {
+                                const Id index{i == 0 ? first : OpIAdd(U32[1], first, Const(i))};
+                                OpStore(global_load_words[word++],
+                                        OpLoad(U32[1], element(storage_types.U32.element, ssbo_id,
+                                                               index)));
+                            }
+                        }
+                        return Id{};
+                    });
+        OpReturn();
+        OpFunctionEnd();
+        return func_id;
+    }};
     const auto define{
         [&](DefPtr ssbo_member, const StorageTypeDefinition& type_def, Id type, size_t size) {
             const u32 shift{static_cast<u32>(std::countr_zero(size))};
@@ -1873,6 +2132,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
         if (use.write_u16 && has_routable_buffer && profile.support_int16 &&
             profile.support_storage_buffer_16bit && profile.support_descriptor_aliasing) {
             functions->write_u16 = define_write(&StorageDefinitions::U16, storage_types.U16, U16, 1);
+        }
+        for (GlobalLoadFunction& function : global_load_functions) {
+            if (function.route == route) {
+                function.id = define_grouped_load(function);
+            }
         }
         if (all || use.accesses[0] || words) {
             std::tie(functions->load_u32, functions->write_u32) =
