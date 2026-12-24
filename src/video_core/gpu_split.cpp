@@ -82,6 +82,22 @@ inline void Pause() {
 #endif
 }
 
+u64 NanosecondsSince(std::chrono::steady_clock::time_point start) {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count());
+}
+
+/// LICHII_GPU_SPINS=<n>: how many pauses the front and the back spend on a wait before they sleep
+/// in the OS (16384 by default: about 0.27 ms on Zen 2, whose pause takes some 65 cycles).
+u32 WaitSpins() {
+    static const u32 spins = [] {
+        const char* const text = std::getenv("LICHII_GPU_SPINS");
+        return text != nullptr ? static_cast<u32>(std::strtoul(text, nullptr, 10)) : 16384u;
+    }();
+    return spins;
+}
+
 BackIdleTrace::FrontState WaitState(DrainSite site) {
     return site == DrainSite::ListWriters || site == DrainSite::ListCopies ||
                    site == DrainSite::ListSync || site == DrainSite::ListFlush
@@ -676,7 +692,7 @@ void GpuSplit::Drain(DrainSite site) {
                 RequestBackQuiet();
                 hook_asked = true;
             }
-            if (spins < 16384) {
+            if (spins < WaitSpins()) {
                 Pause();
             } else {
                 SleepForBack(write_position, true, on_engine);
@@ -1463,7 +1479,7 @@ bool GpuSplit::ReachedOnEngine(u64 target, std::memory_order order) const {
 }
 
 void GpuSplit::Backoff(u32 spins, u64 target, bool on_engine) {
-    if (spins < 16384) {
+    if (spins < WaitSpins()) {
         Pause();
         return;
     }
@@ -2521,7 +2537,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             const auto spin_start = g_acquire_counting ? std::chrono::steady_clock::now()
                                                        : std::chrono::steady_clock::time_point{};
             // The front usually sends more within microseconds: spin briefly before sleeping.
-            for (u32 spins = 0; spins < 16384 && available == read_position; ++spins) {
+            for (u32 spins = 0; spins < WaitSpins() && available == read_position; ++spins) {
                 if ((spins & 31) == 0 && hook_requested.load(std::memory_order_relaxed)) {
                     break;
                 }
@@ -2541,11 +2557,17 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 // too, so the deferred submit can't overlap whatever the front does next.
                 bool notified_front = false;
                 if (!is_quiet) {
+                    const auto hook_start = g_acquire_counting
+                                                ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
                     if (!Posts(PostedOp::IdleHook)) {
                         WaitRender();
                     }
                     if (idle_hook != nullptr) {
                         idle_hook(idle_argument);
+                    }
+                    if (g_acquire_counting) {
+                        Count(g_acquire_stats.back_hook_ns, NanosecondsSince(hook_start));
                     }
                     back_quiet.store(true, std::memory_order_seq_cst);
                     is_quiet = true;
@@ -2556,10 +2578,17 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 if (notified_front && available == read_position) {
                     // Front was just woken from a Drain; spin briefly so it can publish the next
                     // batch without GPUBack paying a kernel sleep/wake round-trip.
-                    for (u32 post_spins = 0; post_spins < 32768 && available == read_position;
-                         ++post_spins) {
+                    const auto post_start = g_acquire_counting
+                                                ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
+                    for (u32 post_spins = 0;
+                         post_spins < WaitSpins() * 2 && available == read_position; ++post_spins) {
                         Pause();
                         available = published.load(std::memory_order_acquire);
+                    }
+                    if (g_acquire_counting) {
+                        Count(g_acquire_stats.back_post_waits);
+                        Count(g_acquire_stats.back_post_spin_ns, NanosecondsSince(post_start));
                     }
                 }
             }
@@ -2747,6 +2776,13 @@ void GpuSplit::ReportAcquire() {
     const u64 back_waits = take(stats.back_waits);
     const u64 back_sleeps = take(stats.back_sleeps);
     const double spin_ms = static_cast<double>(take(stats.back_spin_ns)) / 1e6;
+    const u64 back_post_waits = take(stats.back_post_waits);
+    const double post_spin_ms = static_cast<double>(take(stats.back_post_spin_ns)) / 1e6;
+    const double hook_ms = static_cast<double>(take(stats.back_hook_ns)) / 1e6;
+    LOG_INFO(HW_GPU,
+             "Back idle in 10 s: {} pauses at most a wait, {:.1f} ms spinning first, {:.1f} ms in "
+             "the idle hook, {} second spins ({:.1f} ms)",
+             WaitSpins(), spin_ms, hook_ms, back_post_waits, post_spin_ms);
     LOG_INFO(HW_GPU,
              "Acquires: {} passed without a drain ({} by a queued release), {} resumed by a "
              "latch, {} drained ({} by the 1 ms valve; {} equal or mask (of them on a word queued "

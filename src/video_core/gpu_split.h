@@ -132,6 +132,9 @@ struct AcquireStats {
     std::atomic<u64> back_waits{};      ///< The back ran out of work
     std::atomic<u64> back_sleeps{};     ///< Of those: it went to sleep
     std::atomic<u64> back_spin_ns{};    ///< How long it spun for more work before that
+    std::atomic<u64> back_hook_ns{};    ///< Then, in the idle hook with its wait for GPURender
+    std::atomic<u64> back_post_waits{}; ///< And spun again once the front knew it was quiet
+    std::atomic<u64> back_post_spin_ns{};
     std::atomic<u64> mismatches{}; ///< VERIFY: passed, yet the word after a drain doesn't meet it
     std::atomic<u64> unlanded{};   ///< VERIFY: met by a queued release not in memory after a drain
     std::atomic<u64> late{};       ///< VERIFY: a poll kept waiting, yet a drain meets it
