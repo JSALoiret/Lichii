@@ -373,7 +373,12 @@ public:
                     VideoCommon::LichiiTune::no_query_wait.load(std::memory_order_relaxed)
                         ? 0
                         : VK_QUERY_RESULT_WAIT_BIT;
-                if (!wait_on_last || amount == 1) {
+                const u32 fill =
+                    VideoCommon::LichiiTune::fill_queries.load(std::memory_order_relaxed);
+                if (fill != 0) {
+                    cmdbuf.FillBuffer(buffer, base_offset, amount * SamplesQueryBank::QUERY_SIZE,
+                                      fill == 1 ? 0 : 1);
+                } else if (!wait_on_last || amount == 1) {
                     cmdbuf.CopyQueryPoolResults(
                         query_pool, static_cast<u32>(start), static_cast<u32>(amount), buffer,
                         static_cast<u32>(base_offset), SamplesQueryBank::QUERY_SIZE,
