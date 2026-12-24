@@ -10,6 +10,7 @@
 // epilogue (reached by every invocation, see structured_control_flow.cpp) hands them to Vulkan.
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <vector>
@@ -267,6 +268,42 @@ void ComputeMeshEpilogue(EmitContext& ctx) {
     }
 }
 
+// Debug (LICHII_MESH_COPY=1): sends the stage buffer through workgroup memory one more time, to
+// measure what the existing trip costs. The outputs are the same.
+void ExtraMeshCopy(EmitContext& ctx) {
+    static const bool enabled{[] {
+        const char* const value{std::getenv("LICHII_MESH_COPY")};
+        return value && value[0] == '1';
+    }()};
+    if (!enabled) {
+        return;
+    }
+    const Id invocation{LocalInvocation(ctx)};
+    const auto copy_array = [&](Id& array, u32 words) {
+        const Id second{ctx.AddGlobalVariable(
+            ctx.TypePointer(spv::StorageClass::Workgroup,
+                            ctx.TypeArray(ctx.U32[1], ctx.Const(words))),
+            spv::StorageClass::Workgroup)};
+        ctx.interfaces.push_back(second);
+        for (u32 first = 0; first < words; first += ctx.mesh_threads) {
+            const Id word{ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))};
+            const auto copy = [&] {
+                ctx.OpStore(SharedWord(ctx, second, word),
+                            ctx.OpLoad(ctx.U32[1], SharedWord(ctx, array, word)));
+            };
+            if (first + ctx.mesh_threads > words) {
+                If(ctx, ctx.OpULessThan(ctx.U1, word, ctx.Const(words)), copy);
+            } else {
+                copy();
+            }
+        }
+        array = second;
+    };
+    copy_array(ctx.mesh_attributes, ctx.mesh_attribute_words);
+    copy_array(ctx.mesh_map, ctx.mesh_map_bytes);
+    Barrier(ctx);
+}
+
 void MeshEpilogue(EmitContext& ctx) {
     const MeshInfo& mesh{ctx.mesh_info};
     if (ctx.runtime_info.mesh_as_compute) {
@@ -274,6 +311,7 @@ void MeshEpilogue(EmitContext& ctx) {
         return;
     }
     Barrier(ctx);
+    ExtraMeshCopy(ctx);
     Id count{ctx.OpUMin(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.mesh_primitive_count),
                         ctx.Const(mesh.max_primitives))};
     if (Sirit::ValidId(ctx.mesh_num_workgroups)) {

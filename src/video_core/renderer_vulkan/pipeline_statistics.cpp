@@ -3,12 +3,14 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <string>
 #include <string_view>
 
 #include <fmt/ranges.h>
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -59,6 +61,29 @@ void PipelineStatistics::Collect(const Device& device, VkPipeline pipeline) {
         }
         std::scoped_lock lock{mutex};
         collected_stats.push_back(stage_stats);
+    }
+}
+
+bool PipelineStatistics::LogsEachShader() {
+    static const bool enabled{VideoCommon::LichiiTune::EnvInt("LICHII_SHADER_STATS", 0) != 0};
+    return enabled;
+}
+
+void PipelineStatistics::LogShaders(const Device& device, VkPipeline pipeline,
+                                    std::string_view label) {
+    if (!LogsEachShader() || !device.IsKhrPipelineExecutablePropertiesEnabled()) {
+        return;
+    }
+    const std::vector properties{device.GetLogical().GetPipelineExecutablePropertiesKHR(pipeline)};
+    for (u32 executable = 0; executable < static_cast<u32>(properties.size()); ++executable) {
+        const auto& property{properties[executable]};
+        std::string line;
+        for (const auto& statistic :
+             device.GetLogical().GetPipelineExecutableStatisticsKHR(pipeline, executable)) {
+            line += fmt::format(" | {}={}", statistic.name, GetUint64(statistic));
+        }
+        LOG_INFO(Render_Vulkan, "SHADERSTATS {} stages={:#x} '{}' subgroup={}{}", label,
+                 static_cast<u32>(property.stages), property.name, property.subgroupSize, line);
     }
 }
 

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <mutex>
+#include <string_view>
 #include <vector>
 
 #include "common/common_types.h"
@@ -20,6 +21,11 @@ public:
     explicit PipelineStatistics(const Device& device_);
     void Collect(const Device& device, VkPipeline pipeline);
     void Report() const;
+
+    /// Debug (LICHII_SHADER_STATS=1): one log line per shader of the pipeline with everything the
+    /// driver tells about it (SIMD width, spills, instruction counts...).
+    static bool LogsEachShader();
+    static void LogShaders(const Device& device, VkPipeline pipeline, std::string_view label);
 
 private:
     struct Stats {

@@ -327,7 +327,8 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
                                    info.uses_quad_shuffles || info.uses_fswzadd ||
                                    uses_cooperative_matrix;
         VkPipelineCreateFlags flags{};
-        if (device.IsKhrPipelineExecutablePropertiesEnabled() && Settings::values.renderer_debug.GetValue()) {
+        if (device.IsKhrPipelineExecutablePropertiesEnabled() &&
+            (Settings::values.renderer_debug.GetValue() || PipelineStatistics::LogsEachShader())) {
             flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
         }
         if (uses_descriptor_buffer) {
@@ -394,6 +395,10 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
 
         if (pipeline_statistics) {
             pipeline_statistics->Collect(device, *pipeline);
+        }
+        if (PipelineStatistics::LogsEachShader()) {
+            PipelineStatistics::LogShaders(device, *pipeline,
+                                           fmt::format("compute {:016x}", shader_hash));
         }
         // Nothing reads the module once the pipeline exists; the driver keeps its SPIR-V while it
         // lives.

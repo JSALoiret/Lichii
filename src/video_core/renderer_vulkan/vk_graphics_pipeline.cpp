@@ -1173,6 +1173,13 @@ GraphicsPipeline::GraphicsPipeline(
         if (pipeline_statistics) {
             pipeline_statistics->Collect(device, *pipeline);
         }
+        if (PipelineStatistics::LogsEachShader()) {
+            PipelineStatistics::LogShaders(
+                device, *pipeline,
+                fmt::format("graphics {:016x} task={:016x} first={:016x} fragment={:016x}",
+                            key.Hash(), key.unique_hashes[0], key.unique_hashes[1],
+                            key.unique_hashes[5]));
+        }
         // Nothing reads the shader modules once the pipeline exists, and the driver keeps a copy
         // of each one's SPIR-V while it lives (title 1: ~1,500 pipelines, 2-5 modules each).
         // Its SPIR-V is kept compressed (about a tenth of it), so that an evicted pipeline is
@@ -4602,7 +4609,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .primitiveRestartEnable = VK_FALSE,
     };
     VkPipelineCreateFlags flags{};
-    if (device.IsKhrPipelineExecutablePropertiesEnabled() && Settings::values.renderer_debug.GetValue()) {
+    if (device.IsKhrPipelineExecutablePropertiesEnabled() &&
+        (Settings::values.renderer_debug.GetValue() || PipelineStatistics::LogsEachShader())) {
         flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     }
     if (uses_descriptor_buffer) {
