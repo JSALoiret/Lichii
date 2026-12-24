@@ -12,6 +12,7 @@
 #include <thread>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -382,6 +383,13 @@ bool Replayer::BringUp(std::string& error) {
     }
     powered = true;
 
+    // A Switch 2 game maps several GiB: a blob the stream can't name goes with its last use.
+    std::unordered_map<Hash, u32, HashKey> uses;
+    if (config.value("stream_has_own_blobs", false)) {
+        for (const MemoryRecord& memory : start_memory) {
+            ++uses[memory.hash];
+        }
+    }
     auto& backing = system.DeviceMemory().buffer;
     for (const MemoryRecord& memory : start_memory) {
         const auto* bytes = FindBlob(memory.hash);
@@ -395,8 +403,11 @@ bool Replayer::BringUp(std::string& error) {
         }
         std::memcpy(backing.BackingBasePointer() + memory.physical_address, bytes->data(),
                     bytes->size());
+        if (const auto use = uses.find(memory.hash); use != uses.end() && --use->second == 0) {
+            blobs.erase(memory.hash);
+        }
     }
-    start_memory.clear();
+    start_memory = {};
 
     // The SMMU translates through a process page table: one whose addresses are physical offsets.
     process = std::make_unique<Kernel::KProcess>(system.Kernel());
@@ -447,6 +458,11 @@ bool Replayer::BringUp(std::string& error) {
     }
 
     system.GPU().Start();
+    if (options.bench && Settings::values.use_disk_shader_cache.GetValue()) {
+        // The pipelines of an earlier replay: this one isn't to be spent building them.
+        system.GPU().Renderer().ReadRasterizer()->LoadDiskResources(
+            program_id, std::stop_token{}, [](VideoCore::LoadCallbackStage, size_t, size_t) {});
+    }
     if (!states.empty()) {
         std::promise<void> rebound;
         system.GPU().RunInOrder([this, &rebound] {
@@ -678,6 +694,9 @@ bool Replayer::Present(const Record& record, std::string& error) {
 
 bool Replayer::Stream(std::string& error) {
     auto& gpu = system.GPU();
+    // The CPU writes between two commands go to the GPU thread at once: a game's frame has
+    // thousands, and the split's front waits for the back at each call.
+    std::vector<std::pair<MemoryRecord, std::shared_ptr<const std::vector<u8>>>> writes;
     while (!stop) {
         if (gpu.HasSyncRequestFailed()) {
             error = "GPU sync request failed while replaying";
@@ -687,6 +706,17 @@ bool Replayer::Stream(std::string& error) {
         if (!record) {
             error = reader.Error().empty() ? "the trace has no end record" : reader.Error();
             return false;
+        }
+        if (record->type != RecordType::Memory && record->type != RecordType::Blob &&
+            !writes.empty()) {
+            // Before later reads: the split's front may parse the next list from this memory.
+            gpu.RunInOrder(
+                [this, batch = std::exchange(writes, {})] {
+                    for (const auto& [memory, bytes] : batch) {
+                        WriteMemory(memory, *bytes);
+                    }
+                },
+                true);
         }
         switch (record->type) {
         case RecordType::End:
@@ -710,9 +740,7 @@ bool Replayer::Stream(std::string& error) {
                 error = "a memory record names a missing blob or lies outside guest memory";
                 return false;
             }
-            // Before later reads: the split's front may parse the next list from this memory.
-            gpu.RunInOrder([this, memory, bytes = it->second] { WriteMemory(memory, *bytes); },
-                           true);
+            writes.emplace_back(memory, it->second);
             break;
         }
         case RecordType::GmmuMap: {

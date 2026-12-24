@@ -334,6 +334,7 @@ bool Snapshot(Recorder& r, Core::System& system) {
         {"width", 1920},
         {"height", 1080},
         {"presents", r.options.presents},
+        {"stream_has_own_blobs", true},
     };
     const std::string text = config.dump();
     r.writer->Write(RecordType::Config, {reinterpret_cast<const u8*>(text.data()), text.size()});
@@ -383,6 +384,7 @@ bool Snapshot(Recorder& r, Core::System& system) {
     }
     StateAccess::CaptureGlobals(*r.writer, any_channel, system.Host1x().GetSyncpointManager());
     r.writer->Write(RecordType::SnapshotEnd, std::span<const u8>{});
+    r.writer->ForgetBlobs();
     LOG_INFO(HW_GPU, "GPU trace: recording {} presents to {}", r.options.presents,
              r.options.path.string());
     return true;

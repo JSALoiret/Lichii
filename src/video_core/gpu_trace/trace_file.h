@@ -217,6 +217,9 @@ public:
     /// Writes a Memory record for [physical, +bytes.size()) holding `bytes`.
     void WriteMemory(u64 physical, std::span<const u8> bytes);
 
+    /// Later records name no blob written so far: a replay can drop those once it used them.
+    void ForgetBlobs();
+
     /// Finishes the stream with an End record and closes the file. Returns false on a write error.
     bool Finish();
 

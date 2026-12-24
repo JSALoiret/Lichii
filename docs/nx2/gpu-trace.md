@@ -32,7 +32,7 @@ Settings have their default values. `--settings <ini>` takes those of the `[Rend
 - `interval_ms`: from the previous present's end to this one's, gaps included.
 - `submissions`: how many there were.
 
-`bench` holds the mean, the median and the 95th percentile of the presents after the first N, which also fill the caches. Replay a trace once before timing it, for its pipelines to be in the shader cache.
+`bench` holds the mean, the median and the 95th percentile of the presents after the first N, which also fill the caches. Unlike the other replays, this one uses the disk shader cache: run it once before timing, for the trace's pipelines to be there.
 
 These work in a replay as in a game: `EDEN_DKB_FRAME_TRACE=1` logs the draws and the passes of a frame a second, and `EDEN_DKB_GPU_SITES=1` adds the time per source line. `LICHII_TRACE_PERIOD_MS=0` takes every frame it can instead, since a replay lasts a few seconds. `LICHII_NO_DISPATCH_BARRIER=1`, `LICHII_NO_QUERY_WAIT=1`, `LICHII_NO_PIXELS=1` and `LICHII_NO_MESH=1` each take a cost away to tell what it was worth: the image is wrong with them.
 
@@ -64,7 +64,7 @@ A channel that starts submitting after the snapshot ends the recording before it
 
 A 64-byte header (magic `LXGTRACE`, format version, header size), then one zstd stream of records: a 16-byte header (`type`, `size`) and `size` payload bytes. `video_core/gpu_trace/trace_file.h` defines every record. In order:
 
-1. `Config`: JSON with the program id, whether it is a Switch 2 title, the memory layout and the output size.
+1. `Config`: JSON with the program id, whether it is a Switch 2 title, the memory layout and the output size. With `stream_has_own_blobs`, no record after the snapshot names a blob of the snapshot, so the replay frees those once it used them.
 2. Maps: `AddressSpace` (a GMMU with its page geometry), `GmmuMap`, `SmmuMap` (device pages to physical pages, so aliasing survives).
 3. `Channel` per GPU channel, then `State` records: engine registers, the pusher's method state, the Switch 2 macro RAM, QMD scheduler state, syncpoints and semaphore regions (`gpu_trace/state.h`).
 4. `Memory`: physical ranges and their content. Content is a `Blob` stored once and named by its XXH3-128 hash, so identical pages cost nothing after the first.

@@ -139,6 +139,10 @@ void Writer::WriteMemory(u64 physical, std::span<const u8> bytes) {
     WritePod(RecordType::Memory, MemoryRecord{physical, bytes.size(), WriteBlob(bytes)});
 }
 
+void Writer::ForgetBlobs() {
+    impl->blobs.clear();
+}
+
 bool Writer::Finish() {
     if (!IsOpen()) {
         return false;
