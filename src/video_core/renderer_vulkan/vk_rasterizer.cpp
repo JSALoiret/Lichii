@@ -4795,12 +4795,14 @@ std::optional<u32> RasterizerVulkan::Nx2TakeDrawWord(
 
 void RasterizerVulkan::RecordMeshDraw(u32 groups) {
     if (!Tegra::Nx2ListIndirect::IsDrawWord(groups)) {
-        scheduler.Record([this, groups](vk::CommandBuffer cmdbuf) {
+        scheduler.Record([this, groups, hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
             if (scheduler.GraphicsPipelineMissing() ||
                 VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
                 return;
             }
-            cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
+            scheduler.TraceGpuWork(cmdbuf, hashes.first, hashes.second,
+                                   {groups, Scheduler::TraceMeshDraw, 0},
+                                   [&] { cmdbuf.DrawMeshTasksEXT(groups, 1, 1); });
         });
         return;
     }
@@ -4872,12 +4874,16 @@ void RasterizerVulkan::RecordMeshDraw(u32 groups) {
         draw_word_checks.push_back(
             {index, expected->first, expected->second, scheduler.CurrentTick()});
     }
-    scheduler.Record([this, buffer = *draw_word_args, args](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([this, buffer = *draw_word_args, args,
+                      hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
         if (scheduler.GraphicsPipelineMissing() ||
             VideoCommon::LichiiTune::no_mesh.load(std::memory_order_relaxed)) {
             return;
         }
-        cmdbuf.DrawMeshTasksIndirectEXT(buffer, args, 1, static_cast<u32>(Stride));
+        scheduler.TraceGpuWork(
+            cmdbuf, hashes.first, hashes.second, {0, Scheduler::TraceMeshDraw, 1}, [&] {
+                cmdbuf.DrawMeshTasksIndirectEXT(buffer, args, 1, static_cast<u32>(Stride));
+            });
     });
 }
 

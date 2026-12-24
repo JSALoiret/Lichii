@@ -125,6 +125,8 @@ public:
     [[nodiscard]] std::optional<double> GpuBusyMs() const;
     void TraceGraphicsPipeline(const std::array<u64, 6>& hashes);
     void TraceComputePipeline(u64 hash);
+    /// TraceGpuWork's size.y for a task/mesh draw.
+    static constexpr u32 TraceMeshDraw = 0x4d455348;
     /// Worker thread, inside a recorded command: timestamps one draw or dispatch of a sampled
     /// submission. A draw passes its vertex and fragment hashes, a dispatch its compute hash.
     template <typename Func>

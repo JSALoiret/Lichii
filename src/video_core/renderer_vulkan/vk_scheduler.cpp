@@ -990,7 +990,7 @@ void Scheduler::ReportPassTimes(const std::vector<u64>& submission_begin,
     std::ranges::sort(segments, std::greater<>{}, &Segment::ms);
     LOG_INFO(Render_Vulkan, "DKB gpu_passes renderer_frame={} passes={}{} timed_ms={:.3f}",
              trace_sample_frame, count, count == TraceMaxPasses ? " (full)" : "", total_ms);
-    for (size_t i = 0; i < segments.size() && i < 16; ++i) {
+    for (size_t i = 0; i < segments.size() && i < 200; ++i) {
         const auto& [ms, pass, tail] = segments[i];
         std::string shaders;
         for (u32 s = 0; s < pass->num_shaders; ++s) {
@@ -1036,6 +1036,8 @@ void Scheduler::ReportWorkTimes() {
     };
     std::map<std::pair<u64, u64>, Totals> by_shaders;
     double total_ms{};
+    std::array<double, 3> kind_ms{}; // dispatches, draws, task/mesh draws
+    std::array<u32, 3> kind_count{};
     for (u32 i = 0; i < count; ++i) {
         if (results[i * 2].available == 0 || results[i * 2 + 1].available == 0) {
             continue;
@@ -1045,6 +1047,9 @@ void Scheduler::ReportWorkTimes() {
                               trace_timestamp_bits)) *
                           trace_timestamp_period / 1e6;
         const WorkTrace& item = trace_work_items[i];
+        const size_t kind = item.size[1] == TraceMeshDraw ? 2 : item.fragment_hash != 0 ? 1 : 0;
+        kind_ms[kind] += ms;
+        ++kind_count[kind];
         Totals& totals = by_shaders[{item.hash, item.fragment_hash}];
         totals.total_ms += ms;
         ++totals.count;
@@ -1058,8 +1063,8 @@ void Scheduler::ReportWorkTimes() {
                                                                by_shaders.end());
     std::ranges::sort(sorted, std::greater<>{},
                       [](const auto& entry) { return entry.second.total_ms; });
-    if (sorted.size() > 8) {
-        sorted.resize(8);
+    if (sorted.size() > 60) {
+        sorted.resize(60);
     }
     std::string slowest;
     for (const auto& [shaders, totals] : sorted) {
@@ -1074,6 +1079,11 @@ void Scheduler::ReportWorkTimes() {
     LOG_INFO(Render_Vulkan,
              "DKB gpu_work renderer_frame={} timed={} timed_sum_ms={:.3f} slowest:{}",
              trace_sample_frame, count, total_ms, slowest);
+    LOG_INFO(Render_Vulkan,
+             "DKB gpu_kinds renderer_frame={} dispatches={}x {:.3f}ms draws={}x {:.3f}ms "
+             "mesh={}x {:.3f}ms",
+             trace_sample_frame, kind_count[0], kind_ms[0], kind_count[1], kind_ms[1],
+             kind_count[2], kind_ms[2]);
 }
 
 void Scheduler::RecordSiteMarker(std::source_location location) {
