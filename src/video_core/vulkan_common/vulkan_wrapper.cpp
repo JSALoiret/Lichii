@@ -33,7 +33,9 @@ namespace {
 /// The others are measurements, none is safe to play with:
 /// LICHII_BARRIER_NOFLUSH: barriers that wait but make no write visible (image layouts still change).
 /// LICHII_BARRIER_DROP: barriers left out (those that change an image layout keep that part).
-/// Both take "all" or a list of kinds, as LICHII_BARRIER_LOG=1 names them.
+/// LICHII_BARRIER_NARROW: barriers that wait for compute and transfers, not for the draws before
+/// them: right only where what follows reads nothing a draw wrote.
+/// These take "all" or a list of kinds, as LICHII_BARRIER_LOG=1 names them.
 struct BarrierTuneOptions {
     explicit BarrierTuneOptions() {
         const auto flag = [](const char* name) {
@@ -43,6 +45,7 @@ struct BarrierTuneOptions {
         exact = flag("LICHII_BARRIER_EXACT");
         log = flag("LICHII_BARRIER_LOG");
         no_flush = List("LICHII_BARRIER_NOFLUSH");
+        narrow = List("LICHII_BARRIER_NARROW");
         drop = List("LICHII_BARRIER_DROP");
     }
 
@@ -72,12 +75,13 @@ struct BarrierTuneOptions {
     }
 
     [[nodiscard]] bool Any() const {
-        return exact || log || !no_flush.empty() || !drop.empty();
+        return exact || log || !no_flush.empty() || !drop.empty() || !narrow.empty();
     }
 
     bool exact{};
     bool log{};
     std::vector<u32> no_flush;
+    std::vector<u32> narrow;
     std::vector<u32> drop;
 };
 
@@ -496,7 +500,7 @@ void SetObjectName(const DeviceDispatch* dld, VkDevice device, T handle, VkObjec
 
 const bool BarrierTune::enabled = TuneOptions().Any();
 
-bool BarrierTune::Apply(VkPipelineStageFlags src, VkPipelineStageFlags dst,
+bool BarrierTune::Apply(VkPipelineStageFlags& src, VkPipelineStageFlags dst,
                         Span<VkMemoryBarrier>& memory_barriers,
                         Span<VkBufferMemoryBarrier>& buffer_barriers,
                         Span<VkImageMemoryBarrier>& image_barriers) noexcept {
@@ -538,14 +542,21 @@ bool BarrierTune::Apply(VkPipelineStageFlags src, VkPipelineStageFlags dst,
     const u32 hash = kind.Hash();
     const bool drop = BarrierTuneOptions::Has(options.drop, hash);
     const bool no_flush = BarrierTuneOptions::Has(options.no_flush, hash);
-    if (!drop && !no_flush && !options.exact) {
+    static constexpr VkPipelineStageFlags NARROW_STAGES =
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const bool narrow = (src & NARROW_STAGES) != 0 && (src & ~NARROW_STAGES) != 0 &&
+                        BarrierTuneOptions::Has(options.narrow, hash);
+    if (!drop && !no_flush && !narrow && !options.exact) {
         return true;
+    }
+    if (narrow) {
+        src &= NARROW_STAGES;
     }
     const auto rewrite = [&](auto barrier) {
         if (no_flush) {
             barrier.srcAccessMask = 0;
             barrier.dstAccessMask = 0;
-        } else if (options.exact) {
+        } else if (options.exact || narrow) {
             barrier.srcAccessMask = ExactAccess(src, barrier.srcAccessMask);
             barrier.dstAccessMask = ExactAccess(dst, barrier.dstAccessMask);
         }

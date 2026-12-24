@@ -1425,7 +1425,7 @@ struct BarrierTune {
     std::array<VkImageMemoryBarrier, MaxBarriers> images;
 
     /// Points the spans at rewritten copies. False when nothing is left to record.
-    bool Apply(VkPipelineStageFlags src, VkPipelineStageFlags dst,
+    bool Apply(VkPipelineStageFlags& src, VkPipelineStageFlags dst,
                Span<VkMemoryBarrier>& memory_barriers, Span<VkBufferMemoryBarrier>& buffer_barriers,
                Span<VkImageMemoryBarrier>& image_barriers) noexcept;
 };
