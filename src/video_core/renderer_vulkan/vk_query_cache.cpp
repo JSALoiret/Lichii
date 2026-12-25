@@ -920,7 +920,7 @@ private:
         // by the CPU): cached, not device local (a unified-memory device still gets a cached
         // type). Device: not host visible (leaves the small BAR heap alone).
         const VkMemoryPropertyFlags preferred =
-            host ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VkMemoryPropertyFlags{0};
+            host ? VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_HOST_CACHED_BIT} : 0U;
         const VkMemoryPropertyFlags avoided =
             host ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         u32 type = ~0U;
