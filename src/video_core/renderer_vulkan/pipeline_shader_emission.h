@@ -3,11 +3,14 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <vector>
 
 #include "common/assert.h"
 #include "common/logging.h"
+#include "fmt/format.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
 #include "video_core/nx2_refused_shaders.h"
@@ -37,6 +40,15 @@ inline std::vector<u32> EmitPipelineShader(const Shader::Profile& profile,
         VideoCore::Nx2RefusedShaders::Get().Note(
             {.shader_hash = shader_hash, .stage = program.stage}, exception.what());
         throw;
+    }
+    // LICHII_SPV_DUMP=<existing dir>: every emitted module, to read offline
+    if (static const char* const directory = std::getenv("LICHII_SPV_DUMP"); directory) {
+        const auto path = fmt::format("{}/{:016x}-{}.spv", directory, shader_hash,
+                                      static_cast<u32>(program.stage));
+        if (std::FILE* const file = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(code.data(), sizeof(u32), code.size(), file);
+            std::fclose(file);
+        }
     }
     const bool replaced{!reference.empty() && !std::ranges::equal(code, reference)};
     if (used_reference) {
