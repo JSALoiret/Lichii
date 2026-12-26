@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <source_location>
 
 #include "common/common_types.h"
 
@@ -45,8 +46,11 @@ struct DispatchOrder {
     /// The guest ordered its work since the last dispatch it sent (GPU thread).
     static inline std::atomic<bool> guest_sync{true};
 
-    static void NoteWork() noexcept {
+    static void NoteWork(std::source_location where = std::source_location::current()) noexcept {
         if (enabled) {
+            if (order_trace != nullptr) [[unlikely]] {
+                std::fprintf(order_trace, "O %s\n", where.function_name());
+            }
             other_work.store(true, std::memory_order_relaxed);
         }
     }
