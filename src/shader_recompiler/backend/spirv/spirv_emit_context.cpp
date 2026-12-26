@@ -1384,6 +1384,22 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
     }()};
     const bool route32{route32_enabled && info.native_global_bounds &&
                        !profile.select_global_memory_buffer};
+    // LICHII_ROUTE_DIRECT=1: a load only one buffer can serve reads it at the low word of the
+    // distance to its base, with no search and no branch. The binding's bounds return zero past its
+    // end, and before its start too: the distance wraps above any binding's size. Stores and
+    // atomics keep the check, since a stray one would write into the buffer.
+    static const bool route_direct_enabled{[] {
+        const char* const value{std::getenv("LICHII_ROUTE_DIRECT")};
+        return value && value[0] == '1';
+    }()};
+    const auto has_base{[&](size_t index) {
+        const auto& ssbo{info.storage_buffers_descriptors[index]};
+        return ssbo.is_bindless_cbuf || ssbo.indirect_offset == ~0U ||
+               std::ranges::any_of(info.storage_buffers_descriptors, [&ssbo](const auto& desc) {
+                   return desc.cbuf_index == ssbo.cbuf_index &&
+                          desc.cbuf_offset == ssbo.cbuf_offset && desc.indirect_offset == ~0U;
+               });
+    }};
     const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
     const auto base_address{[&](size_t index) {
         const auto& ssbo{info.storage_buffers_descriptors[index]};
@@ -1519,6 +1535,18 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
                                u32 shift, Id result_type, Id fallback,
                                [[maybe_unused]] Routing routing, auto&& callback) -> Id {
         const Id header_label{AddLabel()};
+        if (route32 && route_direct_enabled && routing == Routing::Load && buffers.size() == 1 &&
+            has_base(buffers.front())) {
+            const u32 index{buffers.front()};
+            const Id base_low{OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::Private,
+                                                                       U32[1]),
+                                                           base_variables[index], zero))};
+            const Id addr_low{OpUConvert(U32[1], addr)};
+            const Id ssbo_index{OpShiftRightLogical(U32[1], OpISub(U32[1], addr_low, base_low),
+                                                    Const(shift))};
+            const Id ssbo_id{ssbos[index].*ssbo_member};
+            return callback(element(type_def.element, ssbo_id, ssbo_index), ssbo_id, ssbo_index);
+        }
         const bool select{selects_all_buffers};
         Route found_route;
         if (select && ValidId(search_function)) {
