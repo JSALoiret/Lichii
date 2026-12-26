@@ -1064,6 +1064,17 @@ void Scheduler::ReportPassTimes(const std::vector<u64>& submission_begin,
     }
 }
 
+/// LICHII_SITE_DUMP=<file>: every marker's time in ns, to lay over the counters another program
+/// samples. S lines are submissions (begin, end), C lines commands (time, submission, site), W lines
+/// draws and dispatches (begin, end, hash, fragment hash, size).
+static std::FILE* SiteDump() {
+    static std::FILE* const dump = [] {
+        const char* const path = std::getenv("LICHII_SITE_DUMP");
+        return path != nullptr ? std::fopen(path, "wb") : nullptr;
+    }();
+    return dump;
+}
+
 void Scheduler::ReportWorkTimes() {
     const u32 count = trace_work_count;
     trace_work_count = 0;
@@ -1100,6 +1111,14 @@ void Scheduler::ReportWorkTimes() {
                               trace_timestamp_bits)) *
                           trace_timestamp_period / 1e6;
         const WorkTrace& item = trace_work_items[i];
+        if (std::FILE* const dump = SiteDump(); dump != nullptr) {
+            std::fprintf(dump, "W %.0f %.0f %016llx %016llx %u %u %u\n",
+                         static_cast<double>(results[i * 2].timestamp) * trace_timestamp_period,
+                         static_cast<double>(results[i * 2 + 1].timestamp) * trace_timestamp_period,
+                         static_cast<unsigned long long>(item.hash),
+                         static_cast<unsigned long long>(item.fragment_hash), item.size[0],
+                         item.size[1], item.size[2]);
+        }
         const size_t kind = item.size[1] == TraceMeshDraw ? 2 : item.fragment_hash != 0 ? 1 : 0;
         kind_ms[kind] += ms;
         ++kind_count[kind];
@@ -1183,12 +1202,7 @@ void Scheduler::ReportSiteTimes(const std::vector<u64>& submission_begin,
     if (result != VK_SUCCESS) {
         return;
     }
-    // LICHII_SITE_DUMP=<file>: every marker's time in ns, to lay over the counters another program
-    // samples. S lines are submissions (begin, end), C lines commands (time, submission, site).
-    static std::FILE* const dump = [] {
-        const char* const path = std::getenv("LICHII_SITE_DUMP");
-        return path != nullptr ? std::fopen(path, "wb") : nullptr;
-    }();
+    std::FILE* const dump = SiteDump();
     if (dump != nullptr) {
         const auto ns = [this](u64 ticks) {
             return static_cast<double>(ticks) * trace_timestamp_period;
