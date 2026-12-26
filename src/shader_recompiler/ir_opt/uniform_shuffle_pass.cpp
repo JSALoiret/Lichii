@@ -167,7 +167,8 @@ void UniformShufflePass(IR::Program& program) {
             case IR::Opcode::ShuffleDown:
             case IR::Opcode::ShuffleButterfly:
                 // Whether the lane read from exists still depends on the lane.
-                if (!inst.HasAssociatedPseudoOperation() && uniformity.IsUniform(inst.Arg(0))) {
+                if (!inst.GetAssociatedPseudoOperation(IR::Opcode::GetInBoundsFromOp) &&
+                    uniformity.IsUniform(inst.Arg(0))) {
                     inst.ReplaceUsesWith(IR::Value{inst.Arg(0)});
                 }
                 break;
