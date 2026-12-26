@@ -375,7 +375,7 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool direct, bool guest_syn
         if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
             std::fprintf(VideoCommon::LichiiTune::order_trace, "B %d%d\n", guest_synced, other_work);
         }
-        if (!guest_synced && !other_work) {
+        if (!guest_synced && (!other_work || DispatchOrder::guest_only)) {
             return;
         }
     }

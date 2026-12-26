@@ -29,10 +29,16 @@ inline std::FILE* const order_trace = [] {
 /// LICHII_DISPATCH_ORDER=1: a dispatch waits for the ones before it only when the guest ordered
 /// them, by a wait for idle, a semaphore or a completion marker, as the console does.
 struct DispatchOrder {
+    static bool EnvIs2() {
+        const char* const value = std::getenv("LICHII_DISPATCH_ORDER");
+        return value != nullptr && *value == '2';
+    }
     static inline const bool enabled = [] {
         const char* const value = std::getenv("LICHII_DISPATCH_ORDER");
-        return value != nullptr && *value == '1';
+        return value != nullptr && (*value == '1' || *value == '2');
     }();
+    /// 2: not safe, forgets the host commands in between, to tell the most this brings.
+    static inline const bool guest_only = EnvIs2();
     /// Set by every host command that is not a guest dispatch: whatever Lichii records in between
     /// keeps the barrier of the next one.
     static inline std::atomic<bool> other_work{true};
