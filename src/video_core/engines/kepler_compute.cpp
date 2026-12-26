@@ -516,6 +516,10 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 return true;
             },
             [&](u64 address, u32 payload, u32 flags) {
+                if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
+                    std::fprintf(VideoCommon::LichiiTune::order_trace, "R %llx %x %x\n",
+                                 static_cast<unsigned long long>(address), payload, flags);
+                }
                 const bool four_words = (flags >> 30) == 0;
                 if (!memory_manager.IsFullyMappedRange(address, four_words ? 16 : sizeof(payload))) return false;
                 const auto checked_device =

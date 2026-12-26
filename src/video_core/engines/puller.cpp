@@ -778,6 +778,10 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         LOG_INFO(HW_GPU, "nx2 puller sub={} method={:#x} arg={:#x}", method_call.subchannel,
                  method_call.method, method_call.argument);
     }
+    if (VideoCommon::LichiiTune::order_trace != nullptr && method_call.method != 0) [[unlikely]] {
+        std::fprintf(VideoCommon::LichiiTune::order_trace, "H %x %x\n", method_call.method,
+                     method_call.argument);
+    }
     regs.reg_array[method_call.method] = method_call.argument;
     const auto method = static_cast<BufferMethods>(method_call.method);
 
