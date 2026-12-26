@@ -366,8 +366,19 @@ bool ViewportKeepsDepth(const Maxwell& regs) {
 /// (Mario Kart 8 Deluxe's Sky-High Sundae, #1905).
 constexpr float FAR_PLANE_DEPTH_BIAS = 16.0f;
 
+using VideoCommon::LichiiTune::DispatchOrder;
+
 /// Earlier writes must be visible to a dispatch, including its indirect arguments.
-void RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool direct = false) {
+void RecordDispatchBarrier(vk::CommandBuffer cmdbuf, bool direct, bool guest_synced) {
+    if (DispatchOrder::enabled) {
+        const bool other_work = DispatchOrder::other_work.exchange(false, std::memory_order_relaxed);
+        if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
+            std::fprintf(VideoCommon::LichiiTune::order_trace, "B %d%d\n", guest_synced, other_work);
+        }
+        if (!guest_synced && !other_work) {
+            return;
+        }
+    }
     if (DispatchHazards::mode != 0) [[unlikely]] {
         auto& hazards = DispatchHazards::Get();
         direct ? hazards.Barrier(cmdbuf) : hazards.FullBarrier(cmdbuf);
@@ -3765,6 +3776,7 @@ struct RasterizerVulkan::UnlentDispatch {
     ComputeStorageWrites written_storage_buffers;
     std::optional<VideoCommon::Nx2UnlentReadDownload<VkBuffer, StagingBufferRef>> early_download;
     u64 position{};
+    bool guest_synced{true};
 
     void operator()() {
         rasterizer->PlayUnlentDispatch(*this);
@@ -3925,6 +3937,7 @@ bool RasterizerVulkan::TryUnlendDispatch() {
     const auto& compute_regs = kepler_compute->regs;
     split.EmplaceUnlent<UnlentDispatch>(
         [&](UnlentDispatch& dispatch) {
+            dispatch.guest_synced = DispatchOrder::TakeSync();
             dispatch.rasterizer = this;
             dispatch.engine = maxwell3d;
             dispatch.pipeline = pipeline;
@@ -4013,6 +4026,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
+        scheduler.Record([](vk::CommandBuffer) { DispatchOrder::NoteWork(); });
         return;
     }
     std::scoped_lock lock{texture_cache.mutex};
@@ -4037,6 +4051,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     }
     if (!configured) {
         split.NoteUnlentDispatchFailed();
+        scheduler.Record([](vk::CommandBuffer) { DispatchOrder::NoteWork(); });
         return;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -4054,9 +4069,9 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         }
         const bool prepared_storage = PrepareComputeStorageWrites(dispatch.written_storage_buffers);
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
-        scheduler.Record([this, pipeline, buffer, offset,
+        scheduler.Record([this, pipeline, buffer, offset, synced = dispatch.guest_synced,
                           bind = std::move(deferred_bind)](vk::CommandBuffer cmdbuf) {
-            RecordDispatchBarrier(cmdbuf);
+            RecordDispatchBarrier(cmdbuf, false, synced);
             if (bind) {
                 bind(cmdbuf);
             }
@@ -4065,6 +4080,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
             }
             scheduler.TraceGpuWork(cmdbuf, pipeline->ShaderHash(), 0, {},
                                    [&] { cmdbuf.DispatchIndirect(buffer, offset); });
+            DispatchOrder::NoteDispatch();
         });
         SyncComputeStorageWrites(dispatch.written_storage_buffers);
         if (prepared_storage) {
@@ -4088,7 +4104,9 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     const bool prepared_storage = PrepareComputeStorageWrites(dispatch.written_storage_buffers);
     bool marked_effects = false;
     if (marking_effects) {
-        scheduler.Record([](vk::CommandBuffer cmdbuf) { RecordDispatchBarrier(cmdbuf, true); });
+        scheduler.Record([synced = dispatch.guest_synced](vk::CommandBuffer cmdbuf) {
+            RecordDispatchBarrier(cmdbuf, true, synced);
+        });
         if (std::ranges::any_of(pipeline->WrittenImages(), [this](VideoCommon::ImageViewId id) {
                 return id && texture_cache.GetImageView(id).gpu_addr == oot_effects_address;
             })) {
@@ -4099,9 +4117,10 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     }
     scheduler.TraceComputePipeline(pipeline->ShaderHash());
     scheduler.Record([this, pipeline, grid = dispatch.grid, bind = std::move(deferred_bind),
-                      marking_effects](vk::CommandBuffer cmdbuf) {
+                      marking_effects,
+                      synced = dispatch.guest_synced](vk::CommandBuffer cmdbuf) {
         if (!marking_effects) {
-            RecordDispatchBarrier(cmdbuf, true);
+            RecordDispatchBarrier(cmdbuf, true, synced);
         }
         if (bind) {
             bind(cmdbuf);
@@ -4111,6 +4130,7 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         }
         scheduler.TraceGpuWork(cmdbuf, pipeline->ShaderHash(), 0, grid,
                                [&] { cmdbuf.Dispatch(grid[0], grid[1], grid[2]); });
+        DispatchOrder::NoteDispatch();
     });
     SyncComputeStorageWrites(dispatch.written_storage_buffers);
     if (marked_effects || prepared_storage) {
@@ -4257,12 +4277,14 @@ void RasterizerVulkan::DispatchCompute() {
                               {qmd.block_dim_x, qmd.block_dim_y, qmd.block_dim_z},
                               indirect_address, indirect_grid);
     }
+    const bool guest_synced = DispatchOrder::TakeSync();
     if (list_slot) {
         // The grid is GPU-written list words (Nx2ListIndirect): the host GPU copied them into the
         // slot at the list's place, and dispatches from there.
         auto& slots = buffer_cache_runtime.Nx2Slots();
         if (!slots.Held(*list_slot)) {
             LOG_ERROR(Render_Vulkan, "Nx2 list slot {} dispatched without a hold", *list_slot);
+            DispatchOrder::NoteSync();
             return;
         }
         const auto [args_buffer, args_offset] = slots.DispatchArguments(*list_slot);
@@ -4271,9 +4293,9 @@ void RasterizerVulkan::DispatchCompute() {
         const bool prepared_storage = PrepareComputeStorageWrites(written_storage_buffers);
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
         scheduler.Record([this, pipeline, byte_addressed_shadow, indirect_buffer = args_buffer,
-                          indirect_offset = args_offset,
+                          indirect_offset = args_offset, guest_synced,
                           bind = std::move(deferred_bind)](vk::CommandBuffer cmdbuf) {
-            RecordDispatchBarrier(cmdbuf);
+            RecordDispatchBarrier(cmdbuf, false, guest_synced);
             if (bind) {
                 bind(cmdbuf);
             }
@@ -4286,6 +4308,7 @@ void RasterizerVulkan::DispatchCompute() {
             scheduler.TraceGpuWork(cmdbuf, pipeline->ShaderHash(), 0, {}, [&] {
                 cmdbuf.DispatchIndirect(indirect_buffer, indirect_offset);
             });
+            DispatchOrder::NoteDispatch();
             if (byte_addressed_shadow) {
                 TextureCacheRuntime::CopyByteAddressedShadow(cmdbuf, *byte_addressed_shadow, true);
             }
@@ -4316,9 +4339,9 @@ void RasterizerVulkan::DispatchCompute() {
         const bool prepared_storage = PrepareComputeStorageWrites(written_storage_buffers);
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
         scheduler.Record([this, pipeline, indirect_buffer = buffer->Handle(),
-                          indirect_offset = offset,
+                          indirect_offset = offset, guest_synced,
                           bind = std::move(deferred_bind)](vk::CommandBuffer cmdbuf) {
-            RecordDispatchBarrier(cmdbuf);
+            RecordDispatchBarrier(cmdbuf, false, guest_synced);
             if (bind) {
                 bind(cmdbuf);
             }
@@ -4328,6 +4351,7 @@ void RasterizerVulkan::DispatchCompute() {
             scheduler.TraceGpuWork(cmdbuf, pipeline->ShaderHash(), 0, {}, [&] {
                 cmdbuf.DispatchIndirect(indirect_buffer, indirect_offset);
             });
+            DispatchOrder::NoteDispatch();
         });
         SyncComputeStorageWrites(written_storage_buffers);
         if (prepared_storage) {
@@ -4344,6 +4368,7 @@ void RasterizerVulkan::DispatchCompute() {
     const std::array<u32, 3> dim{qmd.grid_dim_x, qmd.grid_dim_y, qmd.grid_dim_z};
     const std::array<u32, 3> max_dim{device.GetMaxComputeWorkGroupCount()};
     if (dim[0] > max_dim[0] || dim[1] > max_dim[1] || dim[2] > max_dim[2]) {
+        DispatchOrder::NoteSync();
         return;
     }
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -4351,8 +4376,8 @@ void RasterizerVulkan::DispatchCompute() {
     const bool barrier_recorded = can_replace || marking_effects;
     if (barrier_recorded) {
         // Effects snapshots and temporal upscaling can record work before the native dispatch.
-        scheduler.Record([can_replace](vk::CommandBuffer cmdbuf) {
-            RecordDispatchBarrier(cmdbuf, !can_replace);
+        scheduler.Record([can_replace, guest_synced](vk::CommandBuffer cmdbuf) {
+            RecordDispatchBarrier(cmdbuf, !can_replace, guest_synced);
         });
     }
     bool marked_effects = false;
@@ -4381,14 +4406,15 @@ void RasterizerVulkan::DispatchCompute() {
     const u64 replacement_frame = render_trace_frame;
     scheduler.Record([this, pipeline, dim, byte_addressed_shadow, bind = std::move(deferred_bind),
                       replacement, replacement_failure, replacement_xess, replacement_frame,
-                      barrier_recorded](vk::CommandBuffer cmdbuf) {
+                      barrier_recorded, guest_synced](vk::CommandBuffer cmdbuf) {
         if (!barrier_recorded) {
-            RecordDispatchBarrier(cmdbuf, true);
+            RecordDispatchBarrier(cmdbuf, true, guest_synced);
         }
         if (replacement && !replacement->EvaluationFailed() &&
                         !(replacement_failure &&
                             replacement_failure->load(std::memory_order_acquire))) {
             DispatchHazards::Get().Forget();
+            DispatchOrder::NoteWork();
             return;
         }
         if (replacement) {
@@ -4410,6 +4436,7 @@ void RasterizerVulkan::DispatchCompute() {
         }
         scheduler.TraceGpuWork(cmdbuf, pipeline->ShaderHash(), 0, dim,
                                [&] { cmdbuf.Dispatch(dim[0], dim[1], dim[2]); });
+        DispatchOrder::NoteDispatch();
         if (byte_addressed_shadow) {
             TextureCacheRuntime::CopyByteAddressedShadow(cmdbuf, *byte_addressed_shadow, true);
         }
@@ -4430,6 +4457,9 @@ void RasterizerVulkan::DispatchCompute() {
 
     if (!can_replace) {
         TryOcarinaUpscale(*pipeline, native_key, false);
+    }
+    if (DispatchOrder::enabled && OcarinaTemporalEnabled()) {
+        scheduler.Record([](vk::CommandBuffer) { DispatchOrder::NoteWork(); });
     }
 
     // Log compute dispatch
@@ -6060,6 +6090,7 @@ void RasterizerVulkan::FlushAndInvalidateRegion(DAddr addr, u64 size,
 }
 
 void RasterizerVulkan::WaitForIdle() {
+    DispatchOrder::NoteSync();
     if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
         std::fprintf(VideoCommon::LichiiTune::order_trace, "WFI\n");
     }

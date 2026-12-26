@@ -26,6 +26,37 @@ inline std::FILE* const order_trace = [] {
     return path != nullptr ? std::fopen(path, "wb") : nullptr;
 }();
 
+/// LICHII_DISPATCH_ORDER=1: a dispatch waits for the ones before it only when the guest ordered
+/// them, by a wait for idle, a semaphore or a completion marker, as the console does.
+struct DispatchOrder {
+    static inline const bool enabled = [] {
+        const char* const value = std::getenv("LICHII_DISPATCH_ORDER");
+        return value != nullptr && *value == '1';
+    }();
+    /// Set by every host command that is not a guest dispatch: whatever Lichii records in between
+    /// keeps the barrier of the next one.
+    static inline std::atomic<bool> other_work{true};
+    /// The guest ordered its work since the last dispatch it sent (GPU thread).
+    static inline std::atomic<bool> guest_sync{true};
+
+    static void NoteWork() noexcept {
+        if (enabled) {
+            other_work.store(true, std::memory_order_relaxed);
+        }
+    }
+    static void NoteDispatch() noexcept {
+        other_work.store(false, std::memory_order_relaxed);
+    }
+    static void NoteSync() noexcept {
+        if (enabled) {
+            guest_sync.store(true, std::memory_order_relaxed);
+        }
+    }
+    [[nodiscard]] static bool TakeSync() noexcept {
+        return !enabled || guest_sync.exchange(false, std::memory_order_relaxed);
+    }
+};
+
 inline s64 EnvInt(const char* name, s64 fallback) {
     const char* const value = std::getenv(name);
     return value != nullptr && *value != '\0' ? std::atoll(value) : fallback;

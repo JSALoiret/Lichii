@@ -84,6 +84,11 @@ KeplerCompute::KeplerCompute(MemoryManager& memory_manager_)
                              static_cast<u32>(KEPLER_COMPUTE_REG_INDEX(data_upload))}) {
         native_plain_methods[method] = false;
     }
+    if (VideoCommon::LichiiTune::DispatchOrder::enabled) {
+        for (const u32 method : {0x44U, 0x87U, 0x5a6U}) { // Waits and cache invalidations
+            native_plain_methods[method] = false;
+        }
+    }
     if (std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr) {
         native_plain_methods[0x5a] = false;
         for (u32 method = 0xc6; method <= 0x108; ++method) {
@@ -159,6 +164,9 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
 }
 
 bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 argument, bool is_last_call) {
+    if (method == 0x44 || method == 0x87 || method == 0x5a6) {
+        VideoCommon::LichiiTune::DispatchOrder::NoteSync();
+    }
     if (native_context && !front_macros) {
         if (method == 0x45) native_compute_uploaded = true;
         if (method == 0x47) native_compute_positions_bound = true;
@@ -516,6 +524,11 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 return true;
             },
             [&](u64 address, u32 payload, u32 flags) {
+                // Every dispatch also counts itself done with an ADD, which orders nothing by
+                // itself: a wait for the count is noted by the wait.
+                if (!(flags & (1U << 26)) || ((flags >> 20) & 7) != 0) {
+                    VideoCommon::LichiiTune::DispatchOrder::NoteSync();
+                }
                 if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
                     std::fprintf(VideoCommon::LichiiTune::order_trace, "R %llx %x %x\n",
                                  static_cast<unsigned long long>(address), payload, flags);

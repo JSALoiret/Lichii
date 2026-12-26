@@ -20,6 +20,7 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/vulkan_common/vulkan.h"
 
 #ifdef _MSC_VER
@@ -1508,6 +1509,7 @@ public:
         return handle;
     }
     void Begin(const VkCommandBufferBeginInfo& begin_info) const {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Check(dld->vkBeginCommandBuffer(handle, &begin_info));
     }
 
@@ -1518,6 +1520,7 @@ public:
 
     void BeginRenderPass(const VkRenderPassBeginInfo& renderpass_bi,
                          VkSubpassContents contents) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdBeginRenderPass(handle, &renderpass_bi, contents);
         BarrierBatch::Current().pass_owner = handle;
     }
@@ -1632,11 +1635,13 @@ public:
 
     void ClearColorImage(VkImage image, VkImageLayout layout, VkClearColorValue color,
                          Span<VkImageSubresourceRange> ranges) {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
     }
 
     void ClearDepthStencilImage(VkImage image, VkImageLayout layout, VkClearDepthStencilValue value,
                                 Span<VkImageSubresourceRange> ranges) {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
                                          ranges.data());
     }
@@ -1644,21 +1649,25 @@ public:
     void BlitImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                    VkImageLayout dst_layout, Span<VkImageBlit> regions,
                    VkFilter filter) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdBlitImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data(), filter);
     }
 
     void ResolveImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                       VkImageLayout dst_layout, Span<VkImageResolve> regions) {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdResolveImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                                regions.data());
     }
 
     void Dispatch(u32 x, u32 y, u32 z) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdDispatch(handle, x, y, z);
     }
 
     void DispatchIndirect(VkBuffer indirect_buffer, VkDeviceSize offset) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdDispatchIndirect(handle, indirect_buffer, offset);
     }
 
@@ -1772,23 +1781,27 @@ public:
 
     void CopyBufferToImage(VkBuffer src_buffer, VkImage dst_image, VkImageLayout dst_image_layout,
                            Span<VkBufferImageCopy> regions) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdCopyBufferToImage(handle, src_buffer, dst_image, dst_image_layout, regions.size(),
                                     regions.data());
     }
 
     void CopyBuffer(VkBuffer src_buffer, VkBuffer dst_buffer,
                     Span<VkBufferCopy> regions) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdCopyBuffer(handle, src_buffer, dst_buffer, regions.size(), regions.data());
     }
 
     void CopyImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                    VkImageLayout dst_layout, Span<VkImageCopy> regions) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdCopyImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data());
     }
 
     void CopyImageToBuffer(VkImage src_image, VkImageLayout src_layout, VkBuffer dst_buffer,
                            Span<VkBufferImageCopy> regions) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdCopyImageToBuffer(handle, src_image, src_layout, dst_buffer, regions.size(),
                                     regions.data());
     }
@@ -1796,17 +1809,20 @@ public:
     void CopyQueryPoolResults(VkQueryPool query_pool, u32 first_query, u32 query_count,
                               VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize stride,
                               VkQueryResultFlags flags) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdCopyQueryPoolResults(handle, query_pool, first_query, query_count, dst_buffer,
                                        dst_offset, stride, flags);
     }
 
     void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
                     u32 data) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
     }
 
     void UpdateBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize data_size,
                       const void* data) const noexcept {
+        VideoCommon::LichiiTune::DispatchOrder::NoteWork();
         Work().vkCmdUpdateBuffer(handle, dst_buffer, dst_offset, data_size, data);
     }
 

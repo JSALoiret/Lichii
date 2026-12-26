@@ -63,6 +63,19 @@ void OnBack(const Func& func,
     }
 }
 
+/// The dispatches after a host wait run after what it waits for.
+void NoteDispatchSync() {
+    using VideoCommon::LichiiTune::DispatchOrder;
+    if (!DispatchOrder::enabled) {
+        return;
+    }
+    if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
+        split.Defer([] { DispatchOrder::NoteSync(); }, 0, VideoCommon::GpuSplit::Writes::Noted);
+    } else {
+        DispatchOrder::NoteSync();
+    }
+}
+
 // Fence work (ReleaseFences, SignalSyncPoint, SignalReference) writes guest memory through fence
 // operations and the caches' downloads only.
 constexpr auto FenceWrites = VideoCommon::GpuSplit::Writes::Caches;
@@ -798,9 +811,11 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
     case BufferMethods::WrcacheFlush:
         break;
     case BufferMethods::RefCnt:
+        NoteDispatchSync();
         OnBack([rasterizer = dma_pusher.rasterizer] { rasterizer->SignalReference(); }, FenceWrites);
         break;
     case BufferMethods::SyncpointOperation:
+        NoteDispatchSync();
         ProcessFenceActionMethod(dma_pusher);
         break;
     case BufferMethods::WaitForIdle:
@@ -809,6 +824,7 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         VideoCommon::GpuSplit::Get().NoteSync();
         break;
     case BufferMethods::SemaphoreOperation: {
+        NoteDispatchSync();
         ProcessSemaphoreTriggerMethod(dma_pusher);
         break;
     }
@@ -841,6 +857,7 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         break;
     }
     case BufferMethods::SemaphoreAcquire: {
+        NoteDispatchSync();
         // On Ampere host classes 0x17..0x1A are SEM_ADDR_LO/HI and SEM_PAYLOAD_LO/HI.
         if (!g_nx2_ampere) {
             ProcessSemaphoreAcquire(dma_pusher);
@@ -848,6 +865,7 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         break;
     }
     case BufferMethods::SemaphoreRelease: {
+        NoteDispatchSync();
         if (g_nx2_ampere) {
             ProcessSemaphoreExecute(dma_pusher, method_call.argument);
         } else {
