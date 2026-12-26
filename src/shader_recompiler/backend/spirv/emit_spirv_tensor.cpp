@@ -512,13 +512,18 @@ Id EmitCooperativeTileK16MulAdd(Sirit::Module& module, const CooperativeHmmaType
         return module.OpCompositeConstruct(u32x2, read(tile_c, word_index),
                                            read(tile_c, add(word_index, imm(1))));
     };
+    // Without NoContraction, Mesa folds the fp32 -> fp16 -> fp32 pair between the K=8 groups away
+    // and the first group's sum is not rounded.
+    const auto convert = [&](Id type, Id value) {
+        const Id converted = module.OpFConvert(type, value);
+        module.Decorate(converted, spv::Decoration::NoContraction);
+        return converted;
+    };
     const auto half_to_float = [&](Id packed) {
-        const Id halves = module.OpBitcast(types.float16x2, packed);
-        return module.OpBitcast(u32x2, module.OpFConvert(f32x2, halves));
+        return module.OpBitcast(u32x2, convert(f32x2, module.OpBitcast(types.float16x2, packed)));
     };
     const auto float_to_half = [&](Id pair) {
-        const Id halves = module.OpFConvert(types.float16x2, module.OpBitcast(f32x2, pair));
-        return module.OpBitcast(u32ty, halves);
+        return module.OpBitcast(u32ty, convert(types.float16x2, module.OpBitcast(f32x2, pair)));
     };
     const Id zero = imm(0);
     store(tile_a_low, row, word(a, 0));
