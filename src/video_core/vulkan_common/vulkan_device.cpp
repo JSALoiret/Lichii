@@ -724,6 +724,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         LOG_INFO(Render_Vulkan, "Merging of consecutive barriers: {}", value[0] == '1');
     }
 
+    const char* const precise_writes = std::getenv("LICHII_PRECISE_WRITES");
+    vk::PreciseWrites::enabled =
+        precise_writes != nullptr ? precise_writes[0] == '1' : is_intel_windows;
+    LOG_INFO(Render_Vulkan, "Precise barrier writes: {}", vk::PreciseWrites::enabled.load());
+
     supports_conditional_barriers =
         !is_intel_windows && driver_id != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
 

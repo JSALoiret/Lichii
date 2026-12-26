@@ -1410,6 +1410,67 @@ private:
     }
 };
 
+/// VK_ACCESS_MEMORY_WRITE_BIT in a barrier's source replaced by the writes its stages can make, which
+/// is all it means there. Intel's Arc driver for Windows writes its whole last level cache back to
+/// memory for that bit, and for a transform feedback counter write, but for none of the others: on an
+/// A750, ~10 us with every unit empty after a 512x512 draw instead of ~2 us, ~400 times a frame.
+/// Transform feedback counters are left out: the barriers that wait for them name them.
+struct PreciseWrites {
+    /// On with that driver, or as LICHII_PRECISE_WRITES says (Device's constructor)
+    static inline std::atomic<bool> enabled{};
+
+    [[nodiscard]] static constexpr VkAccessFlags Writes(VkPipelineStageFlags stages) noexcept {
+        constexpr VkPipelineStageFlags SHADERS =
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+            VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+            VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT |
+            VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+        constexpr VkPipelineStageFlags DEPTH = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        constexpr VkPipelineStageFlags READERS =
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT;
+        constexpr VkPipelineStageFlags GRAPHICS =
+            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        constexpr VkPipelineStageFlags KNOWN =
+            SHADERS | DEPTH | READERS | GRAPHICS | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT |
+            VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+        if ((stages & ~KNOWN) != 0) {
+            return VK_ACCESS_MEMORY_WRITE_BIT;
+        }
+        VkAccessFlags writes = 0;
+        if ((stages & (SHADERS | GRAPHICS)) != 0) {
+            writes |= VK_ACCESS_SHADER_WRITE_BIT;
+        }
+        if ((stages & (DEPTH | GRAPHICS)) != 0) {
+            writes |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        if ((stages & (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | GRAPHICS)) != 0) {
+            writes |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+        if ((stages & (VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | GRAPHICS)) != 0) {
+            writes |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+        }
+        if ((stages & (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) != 0) {
+            writes |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        if ((stages & VK_PIPELINE_STAGE_HOST_BIT) != 0) {
+            writes |= VK_ACCESS_HOST_WRITE_BIT;
+        }
+        return writes;
+    }
+
+    [[nodiscard]] static constexpr VkAccessFlags Of(VkPipelineStageFlags stages,
+                                                    VkAccessFlags access) noexcept {
+        return (access & VK_ACCESS_MEMORY_WRITE_BIT) != 0
+                   ? (access & ~VK_ACCESS_MEMORY_WRITE_BIT) | Writes(stages)
+                   : access;
+    }
+};
+
 /// Barriers rewritten as they are recorded (vulkan_wrapper.cpp, which lists the variables): the
 /// accesses its stages can't make taken out of a barrier, and measurements of what each costs.
 struct BarrierTune {
@@ -2013,13 +2074,19 @@ private:
             const auto src_stage_mask2 = static_cast<VkPipelineStageFlags2>(src_stage_mask);
             const auto dst_stage_mask2 = static_cast<VkPipelineStageFlags2>(dst_stage_mask);
 
+            const bool precise = PreciseWrites::enabled.load(std::memory_order_relaxed);
+            const auto src_access = [&](VkAccessFlags access) {
+                return static_cast<VkAccessFlags2>(
+                    precise ? PreciseWrites::Of(src_stage_mask, access) : access);
+            };
+
             std::array<VkMemoryBarrier2, MaxBarriers> memory_barriers2;
             for (u32 i = 0; i < memory_barriers.size(); ++i) {
                 memory_barriers2[i] = VkMemoryBarrier2{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                     .pNext = nullptr,
                     .srcStageMask = src_stage_mask2,
-                    .srcAccessMask = static_cast<VkAccessFlags2>(memory_barriers[i].srcAccessMask),
+                    .srcAccessMask = src_access(memory_barriers[i].srcAccessMask),
                     .dstStageMask = dst_stage_mask2,
                     .dstAccessMask = static_cast<VkAccessFlags2>(memory_barriers[i].dstAccessMask),
                 };
@@ -2031,7 +2098,7 @@ private:
                     .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
                     .pNext = nullptr,
                     .srcStageMask = src_stage_mask2,
-                    .srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask),
+                    .srcAccessMask = src_access(barrier.srcAccessMask),
                     .dstStageMask = dst_stage_mask2,
                     .dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask),
                     .srcQueueFamilyIndex = barrier.srcQueueFamilyIndex,
@@ -2048,7 +2115,7 @@ private:
                     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                     .pNext = nullptr,
                     .srcStageMask = src_stage_mask2,
-                    .srcAccessMask = static_cast<VkAccessFlags2>(barrier.srcAccessMask),
+                    .srcAccessMask = src_access(barrier.srcAccessMask),
                     .dstStageMask = dst_stage_mask2,
                     .dstAccessMask = static_cast<VkAccessFlags2>(barrier.dstAccessMask),
                     .oldLayout = barrier.oldLayout,
