@@ -25,6 +25,7 @@ if(LICHII_TESTS)
         add_subdirectory(../tests/qt_close_confirmation ${CMAKE_BINARY_DIR}/qt_close_confirmation_tests)
         add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
         add_subdirectory(../tests/qt_file_open ${CMAKE_BINARY_DIR}/qt_file_open_tests)
+        add_subdirectory(../tests/qt_game_list ${CMAKE_BINARY_DIR}/qt_game_list_tests)
         add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
         add_subdirectory(../tests/qt_mod ${CMAKE_BINARY_DIR}/qt_mod_tests)
         add_subdirectory(../tests/qt_mod_store ${CMAKE_BINARY_DIR}/qt_mod_store_tests)
@@ -261,6 +262,8 @@ add_executable(lichii
     set_play_time_dialog.h
     util/clickable_label.cpp
     util/clickable_label.h
+    util/controller_auto_assign.cpp
+    util/controller_auto_assign.h
     util/controller_navigation.cpp
     util/controller_navigation.h
     util/limitable_input_dialog.cpp

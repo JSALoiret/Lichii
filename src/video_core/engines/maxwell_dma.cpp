@@ -12,7 +12,6 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "core/core.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
@@ -427,7 +426,25 @@ void MaxwellDMA::Launch() {
                         convert_linear_2_blocklinear_addr(regs.offset_out + offset), size);
                 }
             } else {
-                if (!accelerate.BufferCopy(regs.offset_in, regs.offset_out, regs.line_length_in)) {
+                const u32 size = regs.line_length_in;
+                if (memory_manager.MaxContinuousRange(regs.offset_in, size) != size ||
+                    memory_manager.MaxContinuousRange(regs.offset_out, size) != size) {
+                    // Buffers may hold it, but not as one span of device memory. The write tells
+                    // them itself: skip_cpu_inner_invalidation would drop a cached one.
+                    if (static u32 logged{}; logged < 8) {
+                        ++logged;
+                        LOG_INFO(HW_GPU,
+                                 "DMA copy {:#x} -> {:#x}, {:#x} bytes: not one range of device "
+                                 "memory on each side, copied through guest memory",
+                                 GPUVAddr(regs.offset_in), GPUVAddr(regs.offset_out), size);
+                    }
+                    read_buffer.resize_destructive(size);
+                    memory_manager.ReadBlock(regs.offset_in, read_buffer.data(), size);
+                    // Images and owed list words that the copy covers only in part: guest memory
+                    // gets the rest of them, which only the GPU has, before the write.
+                    memory_manager.FlushRegion(regs.offset_out, size);
+                    memory_manager.WriteBlock(regs.offset_out, read_buffer.data(), size);
+                } else if (!accelerate.BufferCopy(regs.offset_in, regs.offset_out, size)) {
                     Tegra::Memory::GpuGuestMemoryScoped<
                         u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
                         tmp_write_buffer(memory_manager, regs.offset_in, regs.line_length_in,

@@ -314,7 +314,8 @@ private:
     bool LoadROM(const QString& filename, Service::AM::FrontendAppletParameters params);
     void BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
                   StartGameType with_config = StartGameType::Normal,
-                  BootScanWait scan_wait = BootScanWait::VisibleRows);
+                  BootScanWait scan_wait = BootScanWait::VisibleRows,
+                  bool offer_flyhigh = true);
     void BootGameFromList(const QString& filename, StartGameType with_config);
     /// Ends the session and waits for it; next says on the stopping overlay what follows.
     void ShutdownGame(const QString& next = {});
@@ -448,7 +449,7 @@ private slots:
     void MaybeShowStartupGetStarted();
     void MaybeShowStartupWhatsNew();
     /// The news about fixes comes after the start and What's New, and not in a game.
-    bool MayShowFixedReports() const;
+    bool MayShowReportNews() const;
     void OnWhatsNew();
     void OnAbout();
     void OnEdenDependencies();
@@ -736,6 +737,7 @@ private:
     bool frame_gen_generating = false;
     double frame_gen_fps = 0.0;
     QElapsedTimer frame_gen_fps_timer;
+    u64 refused_guest_memory = 0;
     QAbstractSlider* volume_slider = nullptr;
     QTimer status_bar_update_timer;
 

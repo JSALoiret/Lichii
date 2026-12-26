@@ -30,11 +30,13 @@
 #include "video_core/oot_network.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
+#include "video_core/renderer_vulkan/vk_mesh_buffers.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -610,25 +612,7 @@ private:
         bool pending{};
     } mesh_probe;
     void ReadMeshEmulationProbe();
-    /// Mesh emulation with a task program: the output arena every task draw of a submission
-    /// allocates its mesh workgroups from, and its host-visible counter of allocated words.
-    struct MeshArena {
-        vk::Buffer buffer;
-        vk::Buffer counter;
-        u64 size{};
-        u64 tick{};
-        bool counted{}; ///< the counter of its last submission was read
-    };
-    std::vector<MeshArena> mesh_arenas;
-    size_t mesh_arena_current{~size_t{}};
-    u64 mesh_arena_size{64ULL << 20};
-    /// The current submission's arena, after its counter is reset.
-    const MeshArena& AcquireMeshArena();
-    /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.
-    /// Configure can submit (an ASTC decode, a full descriptor buffer ring), so the tick when
-    /// they were requested may be older than the submission that writes them.
-    boost::container::small_vector<StagingBufferRef, 4> mesh_draw_buffers;
-
+    MeshBuffers mesh_buffers;
     /// Records the task/mesh draw of `groups` groups, or of as many as the draw word it is says.
     void RecordMeshDraw(u32 groups);
     /// Where each draw word's group count is (Nx2TakeDrawWord): the front fills an entry before it
@@ -651,10 +635,11 @@ private:
     std::array<DrawWordPlace, Tegra::Nx2ListIndirect::DrawWordCount> draw_words{};
     u32 next_draw_word{};
     vk::Buffer draw_word_args; ///< VkDrawMeshTasksIndirectCommandEXT every 16 bytes, by draw word
-    bool mesh_arena_used{};
     bool mesh_chunking_logged{};
-    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
-    void ReleaseMeshEmulationBuffers();
+    /// Any thread: how PrepareMeshEmulation splits the draw, nothing if it can't be drawn.
+    [[nodiscard]] std::optional<MeshFallbackPlan> PlanMeshEmulation(
+        const GraphicsPipeline& pipeline, u32 groups) const;
+    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups);
 
     /// Fast draw (nx2_fast_draw.h): what the last recorded draw left bound.
     struct ReusableDraw {

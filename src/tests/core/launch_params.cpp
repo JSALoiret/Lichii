@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/launch_params.h"
 
@@ -115,6 +116,10 @@ TEST_CASE("-d runs the GDB stub without changing the saved settings", "[core][la
     CHECK_FALSE(Settings::IsGdbStubEnabled());
     CHECK(Settings::GdbStubPort() == Settings::values.gdbstub_port.GetValue());
 
+    // Left set, every program a later test boots would wait for a debugger.
+    SCOPE_EXIT {
+        Settings::SetGdbStubLaunchPort(std::nullopt);
+    };
     Core::ApplyLaunchParams(Parse({"lichii", "-d", "7000"}));
     CHECK(Settings::IsGdbStubEnabled());
     CHECK(Settings::GdbStubPort() == 7000);

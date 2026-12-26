@@ -26,7 +26,6 @@
 #include "common/dkb_frame_trace.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
-#include "common/settings.h"
 #include "video_core/gpu_frame_time.h"
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
@@ -34,6 +33,10 @@
 #include "video_core/renderer_vulkan/frame_pacer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+namespace Settings {
+bool SpeedLimitEnabled();
+}
 
 namespace VideoCommon {
 template <typename Trait>

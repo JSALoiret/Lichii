@@ -52,6 +52,7 @@ add_library(video_core STATIC
     dirty_flags.h
     dma_pusher.cpp
     dma_pusher.h
+    dma_pusher_report.cpp
     due_composites.h
     engines/sw_blitter/blitter.cpp
     engines/sw_blitter/blitter.h
@@ -305,6 +306,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_frame_dump.h
     renderer_vulkan/vk_graphics_pipeline.cpp
     renderer_vulkan/vk_graphics_pipeline.h
+    renderer_vulkan/vk_mesh_buffers.cpp
+    renderer_vulkan/vk_mesh_buffers.h
     renderer_vulkan/vk_multi_range_buffer.cpp
     renderer_vulkan/vk_multi_range_buffer.h
     renderer_vulkan/vk_master_semaphore.cpp

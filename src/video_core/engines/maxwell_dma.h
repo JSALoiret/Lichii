@@ -104,7 +104,8 @@ namespace Tegra::Engines {
 
 class AccelerateDMAInterface {
 public:
-    /// Write the value to the register identified by method.
+    /// Copies `amount` bytes in the buffers and in guest memory. Returns false if it copied
+    /// nothing: the caller then copies guest memory and tells the caches.
     virtual bool BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) = 0;
 
     virtual bool BufferClear(GPUVAddr src_address, u64 amount, u32 value) = 0;

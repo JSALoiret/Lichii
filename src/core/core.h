@@ -180,6 +180,7 @@ enum class SystemResultStatus : u32 {
     ErrorUnknown,        ///< Any other error
     ErrorLoader,         ///< The base for loader errors (too many to repeat)
     ErrorMemoryAllocation = 0x10007, ///< Outside ErrorLoader plus the u16 loader result range
+    ErrorKernelBusy = 0x10008, ///< A thread of the last game never finished; needs a restart
 };
 
 /// Whether UnstallApplication resumes the guest after a stall: not while it is paused (the
@@ -265,6 +266,11 @@ public:
     [[nodiscard]] SystemResultStatus Load(Frontend::EmuWindow& emu_window,
                                           const std::string& filepath,
                                           Service::AM::FrontendAppletParameters& params);
+
+    /// Load, but an exception is logged and becomes an error. The next game can still start.
+    [[nodiscard]] SystemResultStatus TryLoad(Frontend::EmuWindow& emu_window,
+                                             const std::string& filepath,
+                                             Service::AM::FrontendAppletParameters& params);
 
     /// Brings up the kernel, Host1x and the GPU without an application process, audio or
     /// services, for a GPU trace replay (video_core/gpu_trace/replay.h). ShutdownMainProcess

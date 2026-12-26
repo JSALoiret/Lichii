@@ -212,6 +212,10 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
 /// takes the same guest memory with the same layout.
 [[nodiscard]] bool IsPaddedWidth(const ImageInfo& info, u32 width) noexcept;
 
+/// Whether two block-linear 2D images of one level and layer differ in the length of their rows in
+/// guest memory, and in nothing else but their height: a resized target, not a padded one.
+[[nodiscard]] bool IsResizedTarget(const ImageInfo& lhs, const ImageInfo& rhs) noexcept;
+
 /// Whether a block-linear 2D image is wider than tall by padding only.
 [[nodiscard]] bool IsPaddedSquare(const ImageInfo& info) noexcept;
 
@@ -259,6 +263,9 @@ struct RenderTargetClip {
 [[nodiscard]] bool IsSubresource(const ImageInfo& candidate, const ImageBase& image,
                                  GPUVAddr candidate_addr, RelaxedOptions options, bool broken_views,
                                  bool native_bgr);
+
+/// How loosely two images over the same memory have to match to be aliases.
+[[nodiscard]] RelaxedOptions AliasOptions(const ImageInfo& lhs, const ImageInfo& rhs) noexcept;
 
 [[nodiscard]] bool IsSubCopy(const ImageInfo& candidate, const ImageBase& image,
                              GPUVAddr candidate_addr);

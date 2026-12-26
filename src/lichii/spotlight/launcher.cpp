@@ -612,6 +612,11 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     library_area->setSpacing(0);
     library_area->addLayout(library_body, 0, 0);
     library_area->addWidget(library, 0, 0, Qt::AlignTop);
+    no_games = new QLabel(Hero::tr("No games found"), library_container);
+    SetTextColor(no_games, Color::TextMuted());
+    no_games->setAttribute(Qt::WA_TransparentForMouseEvents);
+    no_games->hide();
+    library_area->addWidget(no_games, 0, 0, Qt::AlignCenter);
     root_column->addWidget(library_container, 1);
     nextendo_bar = new NextendoBar(games, this);
     root_column->addWidget(nextendo_bar);
@@ -850,6 +855,7 @@ void Launcher::UpdateFormFactor() {
     hero->SetFormFactor(next_factor, tv_scale);
     library->SetFormFactor(next_factor, tv_scale);
     games->SetFormFactor(next_factor, tv_scale);
+    UpdateNoGames();
     if (auto* nb = static_cast<NextendoBar*>(nextendo_bar); nb != nullptr) {
         nb->SetFormFactor(next_factor, tv_scale);
     }
@@ -1195,6 +1201,13 @@ bool Launcher::eventFilter(QObject* watched, QEvent* event) {
     return QWidget::eventFilter(watched, event);
 }
 
+void Launcher::UpdateNoGames() {
+    no_games->setFont(
+        DisplayFont(form_factor == BigPictureFormFactor::TV ? qRound(40.0 * tv_scale) : 26));
+    no_games->setVisible(big_picture && library_available && library_count == 0 &&
+                         !games->IsCarouselMode() && !games->IsPopulating());
+}
+
 void Launcher::UpdateSelection(const QModelIndex& game, int count) {
     if (!game.isValid() && showing_game && games->IsPopulating()) {
         return;
@@ -1202,6 +1215,7 @@ void Launcher::UpdateSelection(const QModelIndex& game, int count) {
     showing_game = game.isValid();
     library_count = count;
     library->SetCount(count);
+    UpdateNoGames();
     QString title = game.data(GameListItemPath::TitleRole).toString();
     if (title.isEmpty()) {
         title = QFileInfo(game.data(GameListItemPath::FullPathRole).toString()).completeBaseName();

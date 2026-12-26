@@ -11,6 +11,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <memory>
+#include <new>
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
@@ -483,86 +484,20 @@ void RasterizerVulkan::ReadMeshEmulationProbe() {
              sample);
 }
 
-const RasterizerVulkan::MeshArena& RasterizerVulkan::AcquireMeshArena() {
-    const u64 tick{scheduler.CurrentTick()};
-    if (mesh_arena_current < mesh_arenas.size() && mesh_arenas[mesh_arena_current].tick == tick) {
-        return mesh_arenas[mesh_arena_current];
-    }
-    // A finished submission's counter holds the words its draws asked for, including those
-    // that did not fit: grow later arenas to hold them.
-    const u64 max_size{MeshFallbackBufferLimit(device.GetMaxStorageBufferRange())};
-    mesh_arena_size = (std::min)(mesh_arena_size, max_size);
-    for (MeshArena& arena : mesh_arenas) {
-        if (arena.counted || !scheduler.IsFree(arena.tick)) {
-            continue;
-        }
-        arena.counted = true;
-        arena.counter.Invalidate();
-        u32 words;
-        std::memcpy(&words, arena.counter.Mapped().data(), sizeof(words));
-        const u64 needed{u64{words} * 4};
-        if (needed > arena.size && mesh_arena_size < max_size) {
-            mesh_arena_size = (std::min)(std::bit_ceil(needed + needed / 4), max_size);
-            LOG_INFO(Render_Vulkan, "Mesh emulation: a submission needed {} MiB of output, arenas "
-                                    "grow to {} MiB",
-                     needed >> 20, mesh_arena_size >> 20);
-        }
-    }
-    std::erase_if(mesh_arenas, [&](const MeshArena& arena) {
-        return arena.counted && arena.size < mesh_arena_size;
-    });
-    auto it{std::ranges::find_if(mesh_arenas, [](const MeshArena& arena) { return arena.counted; })};
-    if (it == mesh_arenas.end()) {
-        const auto make_buffer = [&](u64 size, VkBufferUsageFlags usage, MemoryUsage memory) {
-            return memory_allocator.CreateBuffer(
-                VkBufferCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                    .pNext = nullptr,
-                    .flags = 0,
-                    .size = size,
-                    .usage = usage,
-                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-                    .queueFamilyIndexCount = 0,
-                    .pQueueFamilyIndices = nullptr,
-                },
-                memory);
-        };
-        it = mesh_arenas.insert(
-            mesh_arenas.end(),
-            MeshArena{
-                .buffer = make_buffer(mesh_arena_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                      MemoryUsage::DeviceLocal),
-                .counter = make_buffer(sizeof(u32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                       MemoryUsage::Download),
-                .size = mesh_arena_size,
-            });
-    }
-    // The GPU is done with this arena, and this submission's commands have not been sent yet.
-    const u32 zero{};
-    std::memcpy(it->counter.Mapped().data(), &zero, sizeof(zero));
-    it->counter.Flush();
-    it->tick = tick;
-    it->counted = false;
-    mesh_arena_current = static_cast<size_t>(std::distance(mesh_arenas.begin(), it));
-    return *it;
+std::optional<MeshFallbackPlan> RasterizerVulkan::PlanMeshEmulation(
+    const GraphicsPipeline& pipeline, u32 groups) const {
+    const bool has_task{pipeline.MeshEmulationHasTask()};
+    return PlanMeshFallback(MeshFallbackBufferLimit(device.GetMaxStorageBufferRange()), has_task,
+                            has_task ? u64{pipeline.MeshEmulationPayloadStride()} * sizeof(u32)
+                                     : pipeline.MeshEmulationBlockBytes(),
+                            Shader::Backend::SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32),
+                            device.GetStorageBufferAlignment(),
+                            (std::min)(groups, device.GetMaxComputeWorkGroupCount()[0]));
 }
 
-void RasterizerVulkan::ReleaseMeshEmulationBuffers() {
-    for (StagingBufferRef& ref : mesh_draw_buffers) {
-        staging_pool.FreeDeferred(ref);
-    }
-    mesh_draw_buffers.clear();
-    if (mesh_arena_used) {
-        mesh_arena_used = false;
-        mesh_arenas[mesh_arena_current].tick = scheduler.CurrentTick();
-    }
-}
-
-bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed) {
+bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups) {
     namespace SPIRV = Shader::Backend::SPIRV;
-    const auto& draw_state{maxwell3d->draw_manager.draw_state};
-    const u32 groups{(std::min)(MakeDrawParams(draw_state, 1, is_indexed).num_vertices,
-                                device.GetMaxComputeWorkGroupCount()[0])};
+    groups = (std::min)(groups, device.GetMaxComputeWorkGroupCount()[0]);
     {
         static u64 draws{}, empty{}, total_groups{}, frames{}, frames_drawn{};
         static u64 last_frame{~0ULL};
@@ -590,22 +525,16 @@ bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_
         pipeline.SetMeshEmulationChunks({});
         return true;
     }
+    const std::optional<MeshFallbackPlan> plan{PlanMeshEmulation(pipeline, groups)};
+    if (!plan) {
+        return false;
+    }
+    const auto [groups_per_chunk, args_stride, args_size] = *plan;
     const bool has_task{pipeline.MeshEmulationHasTask()};
     const u64 limit{MeshFallbackBufferLimit(device.GetMaxStorageBufferRange())};
     const u64 block_bytes{pipeline.MeshEmulationBlockBytes()};
     const u64 payload_bytes{u64{pipeline.MeshEmulationPayloadStride()} * sizeof(u32)};
-    const u32 groups_per_chunk{
-        MeshFallbackGroupsPerChunk(limit, has_task ? payload_bytes : block_bytes)};
     constexpr u64 args_bytes{SPIRV::MESH_EMULATION_ARGS_WORDS * sizeof(u32)};
-    if (groups_per_chunk == 0 || (has_task && limit < args_bytes)) {
-        return false;
-    }
-    const u64 args_stride{Common::AlignUp(
-        args_bytes, (std::max)(device.GetStorageBufferAlignment(), VkDeviceSize{sizeof(u32)}))};
-    const u64 args_size{u64{(groups - 1) / groups_per_chunk} * args_stride + args_bytes};
-    if (has_task && args_size > limit) {
-        return false;
-    }
     if (groups > groups_per_chunk && !mesh_chunking_logged) {
         mesh_chunking_logged = true;
         LOG_INFO(Render_Vulkan,
@@ -629,15 +558,23 @@ bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_
     }
     static const bool probe{std::getenv("EDEN_NX2_MESH_EMULATION_PROBE") != nullptr};
     const bool probe_frame{probe && render_trace_frame % 60 == 0};
-    const MeshArena* const arena{has_task ? &AcquireMeshArena() : nullptr};
-    mesh_arena_used = has_task;
+    const MeshArena* const arena{has_task ? mesh_buffers.AcquireArena(render_trace_frame)
+                                          : nullptr};
+    if (has_task && !arena) {
+        return false;
+    }
 
+    bool refused{};
     const auto request = [&](u64 size, bool download = false) {
         const auto usage = download ? MemoryUsage::Download : MemoryUsage::DeviceLocal;
-        const auto& ref = mesh_draw_buffers.emplace_back(staging_pool.Request(size, usage, true));
-        return std::pair{VkDescriptorBufferInfo{ref.buffer, ref.offset, size},
-                         ref.mapped_span.subspan(
-                             (std::min)(ref.offset, u64{ref.mapped_span.size()}))};
+        const auto ref = mesh_buffers.Request(size, usage, render_trace_frame);
+        if (!ref) {
+            refused = true;
+            return std::pair<VkDescriptorBufferInfo, std::span<u8>>{};
+        }
+        return std::pair{VkDescriptorBufferInfo{ref->buffer, ref->offset, size},
+                         ref->mapped_span.subspan(
+                             (std::min)(ref->offset, u64{ref->mapped_span.size()}))};
     };
     GraphicsPipeline::MeshEmulationChunks chunks;
     const bool probe_task{arena && probe_frame && !mesh_task_probe.pending};
@@ -655,7 +592,7 @@ bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_
                                   {args.buffer, args.offset + (chunks.size() - 1) * args_stride,
                                    args_bytes},
                                   {*arena->counter, 0, sizeof(u32)}};
-            if (probe_task && first == 0 && args_span.size() >= args_bytes) {
+            if (probe_task && !refused && first == 0 && args_span.size() >= args_bytes) {
                 mesh_task_probe = {
                     .args = args_span,
                     .tick = scheduler.CurrentTick(),
@@ -691,6 +628,9 @@ bool RasterizerVulkan::PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_
                     LOG_WARNING(Render_Vulkan, "Mesh emulation probe: output buffer is not mapped");
                 }
             }
+        }
+        if (refused) {
+            return false;
         }
         first += count;
     }
@@ -728,7 +668,8 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
                      gpu.ShaderNotify()),
       accelerate_dma(buffer_cache, texture_cache, scheduler),
       fence_manager(*this, gpu, texture_cache, buffer_cache, query_cache, device, scheduler),
-      frame_dump(device, memory_allocator, scheduler) {
+      frame_dump(device, memory_allocator, scheduler),
+      mesh_buffers(device, memory_allocator, scheduler, staging_pool) {
     scheduler.SetQueryCache(query_cache);
     buffer_cache.SetPendingCpuWrites(
         [this](const std::function<void(DAddr, size_t)>& callback) {
@@ -927,6 +868,7 @@ RasterizerVulkan::~RasterizerVulkan() {
     VideoCommon::GpuSplit::Get().WatchRenderLocks({});
     VideoCommon::GpuSplit::Get().SetIdleHook(nullptr, nullptr);
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(nullptr, nullptr);
+    VideoCommon::GpuSplit::Get().SetLendHooks(nullptr, nullptr, nullptr);
     // The channels are gone by now, and submitting invalidates the state tracker's flags.
     state_tracker.ClearChannel();
     scheduler.WaitWorker();
@@ -1484,7 +1426,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         }
     };
     SCOPE_EXIT {
-        ReleaseMeshEmulationBuffers();
+        mesh_buffers.Release();
     };
     namespace Profile = VideoCommon::Nx2Profile;
     namespace FastDraw = VideoCommon::Nx2FastDraw;
@@ -1595,8 +1537,11 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         TraceRenderState(is_indexed, "mesh-skipped", nullptr);
         return;
     }
-    if (emulated_mesh && !PrepareMeshEmulation(*pipeline, is_indexed)) {
-        report_failure("mesh emulation buffer limit");
+    if (emulated_mesh &&
+        !PrepareMeshEmulation(
+            *pipeline,
+            MakeDrawParams(maxwell3d->draw_manager.draw_state, 1, is_indexed).num_vertices)) {
+        report_failure("no mesh emulation buffer");
         return;
     }
     std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
@@ -2258,10 +2203,9 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         !device.IsExtIndexTypeUint8Supported()) {
         return lend(Reason::Uint8Index);
     }
-    // EDEN_NX2_RENDER_UNLEND_MESH: native task/mesh pipelines take the unlent draw (Fritchii
-    // c1bf9ddf94); the compute emulation stays lent.
-    const bool unlend_mesh =
-        VideoCommon::GpuSplit::UnlendsMesh() && device.IsExtMeshShaderSupported();
+    // EDEN_NX2_RENDER_UNLEND_MESH: task/mesh pipelines take the unlent draw (Fritchii c1bf9ddf94),
+    // the compute emulation too.
+    const bool unlend_mesh = VideoCommon::GpuSplit::UnlendsMesh();
     if (regs.IsMeshEnabled() && !unlend_mesh) {
         return lend(Reason::Mesh);
     }
@@ -2329,9 +2273,15 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         return lend(Reason::NotBuilt); // Draw refuses it
     }
     if (pipeline == nullptr || !pipeline->CanUnlend() ||
-        (pipeline->IsMeshPipeline() && (!unlend_mesh || pipeline->IsEmulatedMesh()))) {
+        (pipeline->IsMeshPipeline() &&
+         (!unlend_mesh || (!pipeline->IsEmulatedMesh() && !device.IsExtMeshShaderSupported())))) {
         return lend(pipeline != nullptr && pipeline->IsMeshPipeline() ? Reason::Mesh
                                                                       : Reason::NotBuilt);
+    }
+    // Past the device's limits the draw is skipped, which a lend does before it binds anything:
+    // once the packet is made, GPURender has to play its buffer half.
+    if (pipeline->IsEmulatedMesh() && !PlanMeshEmulation(*pipeline, params.num_vertices)) {
+        return lend(Reason::Mesh);
     }
     // Owed list words (Nx2ListIndirect) in the draw's buffers are patched in its packet, but
     // the back reads texture handles and storage buffer descriptors from the constant buffers
@@ -2497,6 +2447,11 @@ bool RasterizerVulkan::TryUnlendDraw(bool is_indexed, u32 instance_count) {
         split.NotePools(regs.tex_header.Address(), (u64{regs.tex_header.limit} + 1) * 32,
                         regs.tex_sampler.Address(), (u64{regs.tex_sampler.limit} + 1) * 32);
     });
+    if (pipeline->IsEmulatedMesh()) {
+        // Its host pipeline has a static vertex input, which takes the dynamic strides along: the
+        // next draw binds its vertex buffers again, as after a lend.
+        unlent_vb_engine = nullptr;
+    }
     if (gpu.HasSyncRequests()) {
         gpu.TickWork();
     }
@@ -2528,8 +2483,21 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         FlushWork();
         buffer_cache_runtime.Arena().PlayWriteWait(draw.half.commands.TakeWriteWait());
     }
-    std::scoped_lock lock{texture_cache.mutex};
     GraphicsPipeline& pipeline = *draw.pipeline;
+    const bool emulated_mesh = pipeline.IsEmulatedMesh();
+    SCOPE_EXIT {
+        if (emulated_mesh) {
+            mesh_buffers.Release();
+        }
+    };
+    if (emulated_mesh && !PrepareMeshEmulation(pipeline, draw.params.num_vertices)) {
+        // No memory for its buffers. The draw is left out, but its packet is played without
+        // workgroups: later draws need its uploads, arena stamp and uniforms.
+        VideoCommon::GpuSplit::Get().NoteUnlentFailed();
+        TraceDrawFailure("no mesh emulation buffer (unlent)");
+        pipeline.SetMeshEmulationChunks({});
+    }
+    std::scoped_lock lock{texture_cache.mutex};
     bool configured;
     {
         Profile::Scope scope{Profile::Zone::Configure};
@@ -2580,8 +2548,9 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
         scheduler.TraceGraphicsPipeline(hashes);
         trace_draw_hashes = {hashes[1], hashes[5]};
         if (pipeline.IsMeshPipeline()) {
-            if (pipeline.IsEmulatedMesh()) [[unlikely]] {
+            if (emulated_mesh) {
                 VideoCommon::GpuSplit::Get().NoteUnlentEmulatedMesh();
+                pipeline.RecordMeshEmulationDraw();
             } else {
                 RecordMeshDraw(draw.params.num_vertices);
             }
@@ -7080,6 +7049,7 @@ void RasterizerVulkan::TickFrameRender() {
     buffer_cache_runtime.TickFrameRender();
     frame_dump.TickFrame();
     ++render_trace_frame;
+    mesh_buffers.TickFrame(render_trace_frame);
     render_trace_draws = 0;
     render_trace_clears = 0;
     if (Common::DkbFrameTrace::Enabled()) {
@@ -7758,7 +7728,24 @@ bool AccelerateDMA::DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
 
     if constexpr (IS_IMAGE_UPLOAD) {
         texture_cache.PrepareImage(image_id, true, false);
-        image->UploadMemory(buffer->Handle(), offset, copy_span);
+        try {
+            image->UploadMemory(buffer->Handle(), offset, copy_span);
+        } catch (const std::bad_alloc&) {
+            const auto& info = image->info;
+            if (info.num_samples > 1 &&
+                False(image->flags & VideoCommon::ImageFlagBits::CpuModified) &&
+                (copy.image_offset.x != 0 || copy.image_offset.y != 0 ||
+                 copy.image_extent.width < info.size.width ||
+                 copy.image_extent.height < info.size.height || info.resources.levels > 1 ||
+                 info.resources.layers > 1)) {
+                // The engine would write old guest memory around the copy, and the image would be
+                // loaded from that: skip the copy rather than lose what the GPU drew around it.
+                texture_cache.NoteRefusedHelper("copy into", *image);
+                return true;
+            }
+            // The engine makes the copy in guest memory instead.
+            return false;
+        }
     } else {
         if (offset % BytesPerBlock(image->info.format)) {
             return false;

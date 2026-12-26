@@ -58,11 +58,15 @@ public:
 
     /// Prepares layer descriptors and push constants. The layer is converted to the frame's
     /// encoding (output); an HDR frame bypasses anti-aliasing, post-processing and upscaling.
-    void ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
-                       VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
-                       VkSampler sampler, size_t image_index,
-                       const Tegra::FramebufferConfig& framebuffer,
-                       const Layout::FramebufferLayout& layout, const HdrPresent& output);
+    /// True when FSR was left out because the picture is larger than its place in the window: draw
+    /// it with a filter that reduces.
+    [[nodiscard]] bool ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
+                                     VkDescriptorSet* out_descriptor_set,
+                                     RasterizerVulkan& rasterizer, VkSampler sampler,
+                                     size_t image_index,
+                                     const Tegra::FramebufferConfig& framebuffer,
+                                     const Layout::FramebufferLayout& layout,
+                                     const HdrPresent& output);
 
     /// The layer's image as it is sampled for an HDR frame, for a pass that converts and scales
     /// it in one draw: its region (left, top, right, bottom, normalized; swapped edges flip it).
@@ -121,6 +125,7 @@ private:
     std::variant<std::monostate, FXAA, SMAA> anti_alias{};
     std::optional<HdrConvert> hdr_convert{};
     std::variant<std::monostate, SGSR, FSR, FSR3> sr_filter{};
+    bool reduce_logged{};
 #ifdef HAS_RESHADE
     std::optional<PostProcessChain> post_process{};
     u64 post_process_generation{};

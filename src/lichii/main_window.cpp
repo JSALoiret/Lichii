@@ -65,6 +65,7 @@
 #include "lichii/spotlight/confirm.h"
 #include "lichii/spotlight/controller_keyboard.h"
 #include "lichii/spotlight/dialog.h"
+#include "lichii/util/controller_auto_assign.h"
 #include "lichii/util/controller_navigation.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/ingame_bar.h"
@@ -238,6 +239,7 @@ static void KeepOnScreen(QWidget* window) {
 
 // Common //
 #include "common/fs/fs.h"
+#include "common/host_memory.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
@@ -927,16 +929,16 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
         if (!lp.filepath.empty()) {
             BootGame(QString::fromStdString(lp.filepath), ApplicationAppletParameters(),
-                     StartGameType::Normal, BootScanWait::FullScan);
+                     StartGameType::Normal, BootScanWait::FullScan, false);
         } else if (lp.launch_setup) {
             LaunchFirmwareApplet(u64(Service::AM::AppletProgramId::Starter), std::nullopt);
         } else if (!launch_home && lp.launch_hlaunch) {
             std::filesystem::path const sd_dir =
                 Common::FS::GetEdenPathString(Common::FS::EdenPath::SDMCDir);
             auto const hbl_path = (sd_dir / "atmosphere" / "hbl.nsp").string();
-            BootGame(
-                QString::fromStdString(hbl_path),
-                LibraryAppletParameters(0x010000000000100Dull, Service::AM::AppletId::QLaunch));
+            BootGame(QString::fromStdString(hbl_path),
+                     LibraryAppletParameters(0x010000000000100Dull, Service::AM::AppletId::QLaunch),
+                     StartGameType::Normal, BootScanWait::VisibleRows, false);
         }
     }
 
@@ -1378,13 +1380,20 @@ QString ControllerKeys(std::string_view action) {
 
 } // namespace
 
+static BugReporter::Answer AutomaticReportsAnswer() {
+    return {.on = UISettings::values.automatic_reports.GetValue(),
+            .knows_numbers = UISettings::values.automatic_reports_numbers_told.GetValue()};
+}
+
 void MainWindow::InitializeWidgets() {
     render_window = new GRenderWindow(this, input_subsystem);
     bug_reporter = new BugReporter(
-        *QtCommon::system, render_window, this, UISettings::values.automatic_reports.GetValue(),
+        *QtCommon::system, render_window, this, AutomaticReportsAnswer(),
         UISettings::values.update_channel.GetValue() == Settings::UpdateChannel::Nightly);
     connect(this, &MainWindow::EmulationStopping, bug_reporter, &BugReporter::StopCapture);
-    bug_reporter->may_show_fixed = [this] { return MayShowFixedReports(); };
+    bug_reporter->may_show_news = [this] { return MayShowReportNews(); };
+    connect(bug_reporter, &BugReporter::NumbersTold, this,
+            [this] { config->SaveAutomaticReportsNumbersTold(); });
     if (auto* const news = bug_reporter->News()) {
         news->find_icon = [this](quint64 program_id) {
             const auto* const library = game_list->GetModel();
@@ -3176,7 +3185,7 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
         return false;
     }
     const Core::SystemResultStatus result{
-        QtCommon::system->Load(*render_window, filename.toStdString(), params)};
+        QtCommon::system->TryLoad(*render_window, filename.toStdString(), params)};
 
     if (result != Core::SystemResultStatus::Success) {
         // The failed boot may have made a surface on the render widget that never presented.
@@ -3194,6 +3203,11 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
                 tr("Lichii could not allocate the game's memory. Close other applications and "
                    "check that your system has enough available memory and paging-file space, "
                    "then try again."));
+            break;
+        case Core::SystemResultStatus::ErrorKernelBusy:
+            QMessageBox::critical(this, tr("Restart Lichii to start a game"),
+                                  tr("The last game didn't close completely. Restart Lichii, then "
+                                     "start the game again."));
             break;
         case Core::SystemResultStatus::ErrorGetLoader:
             LOG_CRITICAL(Frontend, "Failed to obtain loader for {}!", filename.toStdString());
@@ -3353,7 +3367,7 @@ u64 FirmwareAppletAt(const QString& filename) {
 } // namespace
 
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
-                          StartGameType type, BootScanWait scan_wait) {
+                          StartGameType type, BootScanWait scan_wait, bool offer_flyhigh) {
     if (shutdown_game_in_progress) {
         return;
     }
@@ -3385,7 +3399,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         LOG_INFO(Frontend, "Waiting for the game list scan before booting {}",
                  filename.toStdString());
         const auto boot_token = std::make_shared<bool>(false);
-        const auto boot_once = [this, filename, params, type, boot_token] {
+        const auto boot_once = [this, filename, params, type, offer_flyhigh, boot_token] {
             if (*boot_token) {
                 return;
             }
@@ -3397,7 +3411,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                             "The game list scan is still running; booting without waiting for "
                             "its update and DLC entries");
             }
-            BootGame(filename, params, type, BootScanWait::None);
+            BootGame(filename, params, type, BootScanWait::None, offer_flyhigh);
         };
         library_launch_connection = connect(game_list, &GameList::PopulatingCompleted, this,
                                             boot_once, Qt::SingleShotConnection);
@@ -3408,12 +3422,14 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
 #ifdef HAS_FLYHIGH
     // Frame generation was turned on in the settings, where nothing offers the model: offer it
-    // once before the first game.
+    // once before the first game started from the window. A command-line boot, or a program the
+    // game starts itself, doesn't wait on the offer, which the player may not see.
     static bool flyhigh_offered = false;
     if (!flyhigh_offered && Settings::values.frame_gen.GetValue() &&
         Settings::values.frame_gen_type.GetValue() == Settings::FrameGenType::FlyHigh) {
-        flyhigh_offered = true;
-        OfferFlyHighModel(this);
+        const bool can_ask = offer_flyhigh && isVisible();
+        flyhigh_offered = can_ask;
+        OfferFlyHighModel(this, can_ask);
     }
 #endif
 #ifdef LICHII_NX_TOOLS
@@ -3627,6 +3643,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     QElapsedTimer load_timer;
     load_timer.start();
+    refused_guest_memory = Common::HostMemory::RefusedCommits();
     if (!LoadROM(filename, params)) {
         bug_reporter->ClearGame();
         LOG_ERROR(Frontend, "Core load failed: elapsed_ms={}", load_timer.elapsed());
@@ -4744,6 +4761,10 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
                                        installed};
         romfs = pm.PatchRomFS(base_nca.get(), base_nca->GetRomFS(), type, packed_update_raw, false);
     }
+    if (romfs == nullptr) {
+        failed();
+        return;
+    }
 
     const auto dump_dir =
         choice->target == DumpRomFSTarget::Normal
@@ -5398,7 +5419,7 @@ void MainWindow::OnExecuteProgram(std::size_t program_index) {
 
     LOG_DEBUG(Frontend, "ExecuteProgram booting from path: {}", filename.toStdString());
 
-    BootGame(filename, params);
+    BootGame(filename, params, StartGameType::Normal, BootScanWait::VisibleRows, false);
 }
 
 bool MainWindow::OnLaunchInNewSession(u64 program_id, std::vector<std::vector<u8>> parameters) {
@@ -5768,9 +5789,10 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
             loading_screen->SetBigPictureMode(true);
         }
         game_list->SetBigPictureViewOverride(true);
-        ui->action_Grid_View->setChecked(true);
-        ui->action_Tree_View->setChecked(false);
-        ui->action_Carousel_View->setChecked(true);
+        const auto view = game_list->EffectiveViewMode();
+        ui->action_Grid_View->setChecked(view != Settings::GameListMode::TreeView);
+        ui->action_Tree_View->setChecked(view == Settings::GameListMode::TreeView);
+        ui->action_Carousel_View->setChecked(view == Settings::GameListMode::CarouselView);
         CheckIconSize();
         launcher->SetBigPictureMode(true);
         if (big_picture_nav != nullptr) {
@@ -6258,7 +6280,7 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         SetDefaultUIGeometry();
         RestoreUIState();
     }
-    bug_reporter->SetAutomatic(UISettings::values.automatic_reports.GetValue());
+    bug_reporter->SetAutomatic(AutomaticReportsAnswer());
     InitializeHotkeys();
 
     const bool background_tone_restored = restore_background_tone();
@@ -6935,7 +6957,7 @@ void MainWindow::MaybeAskAboutAutomaticReports() {
     startup_automatic_reports_pending = false;
     const bool on = AutomaticReportsQuestion::Ask(this);
     config->SaveAutomaticReports(on);
-    bug_reporter->SetAutomatic(on);
+    bug_reporter->SetAutomatic(AutomaticReportsAnswer());
     MaybeShowStartupGetStarted();
     MaybeShowStartupWhatsNew();
     MaybeReportCrashes();
@@ -6948,7 +6970,7 @@ void MainWindow::MaybeReportCrashes() {
     bug_reporter->ReportCrashes();
 }
 
-bool MainWindow::MayShowFixedReports() const {
+bool MainWindow::MayShowReportNews() const {
     return !startup_automatic_reports_pending && !startup_get_started_pending &&
            !startup_whats_new_pending && isVisible() && !boot_in_progress && !emulation_running &&
            !close_pending && !launcher->IsBigPictureBootRunning() &&
@@ -8488,6 +8510,23 @@ void MainWindow::UpdateStatusBar() {
         return;
     }
 
+    // Most games stop without a message when an allocation fails: say why, once per game.
+    constexpr u64 Told = ~u64{0};
+    if (refused_guest_memory != Told &&
+        refused_guest_memory != Common::HostMemory::RefusedCommits()) {
+        refused_guest_memory = Told;
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                Spotlight::StartupPrompt::Notify(
+                    this, Spotlight::StartupPrompt::Tone::Error, tr("Windows is out of memory"),
+                    tr("The game asked for more memory, and Windows had none left. The game may "
+                       "freeze or close. Close other programs or make the Windows page file "
+                       "larger, then start the game again."));
+            },
+            Qt::QueuedConnection);
+    }
+
     Common::Nx2Activity::CheckForSleep();
     UpdateOnlineSpeedLock();
     tas_action->setText(Settings::values.tas_enable.GetValue() ? GetTasStateDescription()
@@ -8904,135 +8943,7 @@ void MainWindow::AutoAssignSingleController() {
     }
     last_controller_autodetect = now;
 
-    auto& players = Settings::values.players.GetValue();
-    if (players.empty()) {
-        return;
-    }
-
-    // In docked mode the pad the user holds is Player 1, in handheld mode it is the Handheld
-    // entry. Only a connected entry is reconciled, and Player 1 wins if both are connected.
-    const Core::HID::NpadIdType candidates[2]{Core::HID::NpadIdType::Player1,
-                                              Core::HID::NpadIdType::Handheld};
-    Settings::PlayerInput* active{};
-    Core::HID::NpadIdType active_id{};
-    for (const auto id : candidates) {
-        const auto index = Service::HID::NpadIdTypeToIndex(id);
-        if (index >= players.size() || !players[index].connected) {
-            continue;
-        }
-        active = &players[index];
-        active_id = id;
-        break;
-    }
-    if (active == nullptr) {
-        return;
-    }
-    auto& player = *active;
-    const char* const player_name =
-        active_id == Core::HID::NpadIdType::Handheld ? "Handheld" : "Player 1";
-
-    const auto is_controller_engine = [](const std::string& engine) {
-        return engine.empty() || engine == "any" || engine == "sdl" || engine == "joycon" ||
-               engine == "gcpad";
-    };
-
-    // Only take over when the buttons are controller mappings, "any" or nothing at all.
-    // Keyboard, mouse and UDP mappings are explicit choices and are left alone.
-    for (const auto& button : player.buttons) {
-        if (!is_controller_engine(Common::ParamPackage{button}.Get("engine", ""))) {
-            return;
-        }
-    }
-
-    // Leave the choice to the user when more than one controller is connected.
-    std::vector<Common::ParamPackage> controllers;
-    for (const auto& device : input_subsystem->GetInputDevices()) {
-        const auto engine = device.Get("engine", "");
-        if (engine == "sdl" || engine == "joycon" || engine == "gcpad") {
-            controllers.push_back(device);
-        }
-    }
-    if (controllers.size() != 1) {
-        controller_autodetect_key.clear();
-        return;
-    }
-    const auto& device = controllers.front();
-
-    const auto device_engine = device.Get("engine", "");
-    const auto device_guid = device.Get("guid", "");
-    const auto device_port = device.Get("port", -1);
-
-    // Re-evaluate when the pad or the saved mapping changes: a per-game profile can load stale
-    // bindings while the same pad stays connected, and this scan runs every second.
-    std::string mapping_key =
-        device_engine + "|" + device_guid + "|" + std::to_string(device_port) + "|";
-    for (const auto& button : player.buttons) {
-        mapping_key += button;
-    }
-    for (const auto& analog : player.analogs) {
-        mapping_key += analog;
-    }
-    for (const auto& motion : player.motions) {
-        mapping_key += motion;
-    }
-    if (mapping_key == controller_autodetect_key) {
-        return;
-    }
-    controller_autodetect_key = std::move(mapping_key);
-
-    // Already bound to the pad that is connected: nothing to do. A saved mapping for a pad that
-    // is no longer present falls through and is replaced.
-    for (const auto& button : player.buttons) {
-        const Common::ParamPackage param{button};
-        if (param.Get("engine", "") == device_engine && param.Get("guid", "") == device_guid &&
-            param.Get("port", -1) == device_port) {
-            return;
-        }
-    }
-
-    const auto display = device.Get("display", "controller");
-    const auto buttons = input_subsystem->GetButtonMappingForDevice(device);
-    if (buttons.empty()) {
-        return;
-    }
-    auto* controller = QtCommon::system->HIDCore().GetEmulatedController(active_id);
-    if (controller == nullptr) {
-        return;
-    }
-
-    for (const auto& [index, mapping] : buttons) {
-        auto param = mapping;
-        param.Set("display", display);
-        player.buttons[static_cast<std::size_t>(index)] = param.Serialize();
-        controller->SetButtonParam(static_cast<std::size_t>(index), param);
-    }
-    // Sticks and motion keep a non-controller source the user configured on purpose (a keyboard
-    // stick, a cemuhookudp motion server); only controller mappings are replaced.
-    for (const auto& [index, mapping] : input_subsystem->GetAnalogMappingForDevice(device)) {
-        const auto slot = static_cast<std::size_t>(index);
-        if (slot >= player.analogs.size() ||
-            !is_controller_engine(Common::ParamPackage{player.analogs[slot]}.Get("engine", ""))) {
-            continue;
-        }
-        auto param = mapping;
-        param.Set("display", display);
-        player.analogs[slot] = param.Serialize();
-        controller->SetStickParam(slot, param);
-    }
-    for (const auto& [index, mapping] : input_subsystem->GetMotionMappingForDevice(device)) {
-        const auto slot = static_cast<std::size_t>(index);
-        if (slot >= player.motions.size() ||
-            !is_controller_engine(Common::ParamPackage{player.motions[slot]}.Get("engine", ""))) {
-            continue;
-        }
-        auto param = mapping;
-        param.Set("display", display);
-        player.motions[slot] = param.Serialize();
-        controller->SetMotionParam(slot, param);
-    }
-
-    LOG_INFO(Frontend, "Auto-assigned {} to {} (engine={} guid={} port={})", player_name, display,
-             device_engine, device_guid, device_port);
+    AutoAssignController(QtCommon::system->HIDCore(), *input_subsystem, controller_autodetect_key);
 }
 
 void MainWindow::HideMouseCursor() {

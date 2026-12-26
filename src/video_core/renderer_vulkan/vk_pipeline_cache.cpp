@@ -34,6 +34,7 @@
 #include "common/settings.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/host_memory.h"
 #include "common/memory_detect.h"
 #include "common/scope_exit.h"
 #include "common/shutdown_progress.h"
@@ -979,6 +980,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .needs_lrz_disable = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
         .needs_typeless_read_formats = !formatless_reads,
         .support_storage_image_extended_formats = device.IsStorageImageExtendedFormatsSupported(),
+        .index_storage_buffer_array = profile.select_global_memory_buffer &&
+                                      device.IsStorageBufferArrayNonUniformIndexingSupported(),
     };
     // MoltenVK allows 16 samplers a stage, but more in sets from update-after-bind pools, which
     // it puts in Metal argument buffers. Layouts over the core limits take such a pool
@@ -1906,8 +1909,9 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     // The boot builds (Soon), which Loading Shaders waits for, and the background prebuild. A
     // stopped load cancels both; the workers stay for the game.
     const VideoCommon::ShaderJobBatch boot = jobs.CreateBatch();
-    scheduled_prebuild.emplace(jobs);
-    scheduled_compute_prebuild.emplace(jobs);
+    const auto has_room = [this] { return HasRoomForUnusedPipeline(); };
+    scheduled_prebuild.emplace(jobs, has_room);
+    scheduled_compute_prebuild.emplace(jobs, has_room);
     prebuild_load_begin.reset();
     const std::stop_callback cancel_load{
         stop_loading,
@@ -1925,6 +1929,7 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
         size_t compute_layouts{};
         size_t compute_built{};
         size_t graphics_built{};
+        size_t graphics_left_out{}; ///< RoomForUnusedPipeline
         /// Older sessions' used pipelines in the prebuild, shown in the load's progress
         size_t older_used{};
         bool has_loaded{};
@@ -1961,7 +1966,12 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     // One pass over the records without reading them, which the jobs do in parallel: all
     // translations of a compute key go to one job, which selects candidates by layout.
     ::Common::unordered_map<ComputePipelineCacheKey, std::vector<size_t>> compute_keys;
-    std::vector<std::pair<size_t, GraphicsPipelineCacheKey>> boot_graphics;
+    struct BootGraphics {
+        size_t index;
+        GraphicsPipelineCacheKey key;
+        bool spare; ///< In no recent session's used list
+    };
+    std::vector<BootGraphics> boot_graphics;
     std::vector<std::pair<size_t, GraphicsPipelineCacheKey>> skipped_graphics;
     struct OlderUsed {
         size_t index;
@@ -2121,7 +2131,7 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
         if (used || spare) {
             queued_spare += spare ? 1 : 0;
             ++queued_graphics;
-            boot_graphics.emplace_back(index, *key);
+            boot_graphics.push_back({index, *key, spare});
             continue;
         }
         ++skipped_pipelines;
@@ -2345,7 +2355,16 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     }
     boot_compute.clear();
     compute_keys.clear();
-    for (const auto& [index, key] : boot_graphics) {
+    const auto leave_out = [this, &state, &built_one](bool spare) {
+        if (!spare || HasRoomForUnusedPipeline()) {
+            return false;
+        }
+        std::scoped_lock lock{state.mutex};
+        ++state.graphics_left_out;
+        built_one();
+        return true;
+    };
+    for (const auto& [index, key, spare] : boot_graphics) {
         ++state.total;
         const CacheV2::LogRecord& record = *records[index];
         jobs.Submit(
@@ -2353,9 +2372,12 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
                 .priority = ShaderJobPriority::Soon,
                 .cpu_bytes = TranslationBytes(record.payload.size()),
                 .driver_bytes = DriverCompileBytes,
-                .cpu = [this, &state, &built_one, &pipeline_record, &unreadable, &record, index,
-                        key](VideoCommon::ShaderJobContext& context)
+                .cpu = [this, &state, &built_one, &pipeline_record, &unreadable, &leave_out,
+                        &record, index, key, spare](VideoCommon::ShaderJobContext& context)
                     -> VideoCommon::ShaderDriverStage {
+                    if (leave_out(spare)) {
+                        return {};
+                    }
                     std::unique_ptr<GraphicsPipeline> pipeline;
                     bool incomplete{};
                     if (!context.StopRequested()) {
@@ -2375,8 +2397,11 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
                         built_one();
                         return {};
                     }
-                    return [this, &state, &built_one, key,
+                    return [this, &state, &built_one, &leave_out, key, spare,
                             pipeline = std::move(pipeline)]() mutable {
+                        if (leave_out(spare)) {
+                            return;
+                        }
                         const auto begin = std::chrono::steady_clock::now();
                         pipeline->Build();
                         const auto elapsed = std::chrono::steady_clock::now() - begin;
@@ -2588,6 +2613,12 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
             older_admitted + older_left, skipped_pipelines, deferred_pipelines,
             older_left + skipped_pipelines - (deferred_pipelines - older_admitted),
             prebuild_limit, state.driver_builds.Summary());
+        if (state.graphics_left_out != 0) {
+            LOG_INFO(Render_Vulkan,
+                     "The PC is short of memory: {} of the pipelines build_all_cached_shaders adds "
+                     "left for their first draw",
+                     state.graphics_left_out);
+        }
     }
 
     std::vector<DuplicateGraphicsRecord> no_duplicates;
@@ -3534,9 +3565,22 @@ void PipelineCache::TickFrame(bool allow_evict) {
                      compute_outcome ? compute_outcome->taken_unfinished : 0,
                      compute_outcome ? compute_outcome->unclaimed : 0,
                      compute_outcome ? compute_outcome->driver_builds.Summary() : "none");
+            const size_t compute_left_out = compute_outcome ? compute_outcome->left_out : 0;
+            if (graphics_outcome->left_out + compute_left_out != 0) {
+                LOG_INFO(Render_Vulkan,
+                         "The PC is short of memory: {} graphics and {} compute pipelines of the "
+                         "background prebuild left for their first use",
+                         graphics_outcome->left_out, compute_left_out);
+            }
             prebuild_load_begin.reset();
         }
     }
+}
+
+bool PipelineCache::HasRoomForUnusedPipeline() const {
+    const std::optional<u64> commit_room = Common::HostMemory::SpareCommitRoom();
+    return !commit_room || RoomForUnusedPipeline(0, *commit_room) ||
+           RoomForUnusedPipeline(device.GetDeviceMemoryUsage(), *commit_room);
 }
 
 void PipelineCache::EvictUnusedPipelines() {
@@ -5337,6 +5381,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
         Shader::Optimization::SharedMemoryBoundsPass(program, max_shared_memory);
         program.shared_memory_size = max_shared_memory;
     }
+    KeepKnownRouting(program, key.unique_hash);
     std::unique_ptr<ComputePipeline> pipeline;
     const u64 ir_bytes = emit_pools ? IrBytes(std::span(&program, 1)) : 0;
     if (auto ir_reservation = emit_pools ? queued_ir.TryReserve(ir_bytes) : nullptr) {

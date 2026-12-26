@@ -520,7 +520,12 @@ void SegmentedControl::paintEvent(QPaintEvent*) {
         if (!enabled[i]) {
             ink = Color::TextFaint();
         }
-        if (hasFocus() && selected) {
+        if (IsBigPictureActive()) {
+            if (selected && HasKeyboardFocus(this)) {
+                PaintBigPictureFocusRing(painter, segment, segment.height() / 2.0,
+                                         kind == Kind::Accent);
+            }
+        } else if (hasFocus() && selected) {
             painter.setPen(QPen(Color::Text(), 1));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(QRectF(segment).adjusted(-1.5, -1.5, 1.5, 1.5),

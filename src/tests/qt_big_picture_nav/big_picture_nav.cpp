@@ -26,6 +26,7 @@
 #include <QShortcut>
 #include <QSignalSpy>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStandardItemModel>
 #include <QTableWidget>
 #include <QTest>
@@ -1387,6 +1388,32 @@ private slots:
         }
     }
 
+    void focusRingStandsOutOnSegments() {
+        using Kind = SegmentedControl::Kind;
+        for (const auto& [kind, ring] :
+             {std::pair{Kind::Light, Color::Accent()}, {Kind::Accent, Color::Text()}}) {
+            QWidget window;
+            SegmentedControl filter({u"All"_s, u"Switch 2"_s}, kind, 48, &window);
+            filter.resize(filter.sizeHint());
+            Show(window, {600, 120});
+            // The top edge of the chosen option, a few pixels inside the control
+            const auto edge = [&filter] {
+                const auto image = filter.grab().toImage();
+                return image.pixelColor((QPointF(30, 5) * image.devicePixelRatio()).toPoint())
+                    .rgb();
+            };
+            filter.clearFocus();
+            QVERIFY(edge() != ring.rgb());
+            const auto unfocused = filter.grab().toImage();
+            filter.setFocus(Qt::TabFocusReason);
+            // After a click nothing shows the focus, as on buttons.
+            window.setAttribute(Qt::WA_KeyboardFocusChange, false);
+            QCOMPARE(filter.grab().toImage(), unfocused);
+            window.setAttribute(Qt::WA_KeyboardFocusChange);
+            QCOMPARE(edge(), ring.rgb());
+        }
+    }
+
     void settingsLinkFocus() {
         Preferences prefs({1920, 1080});
         auto& page = prefs.page;
@@ -2186,6 +2213,44 @@ private slots:
             QVERIFY(HasKeyboardFocus(home.search));
             QCOMPARE(home.search->text(), save ? u"q"_s : QString{});
         }
+    }
+
+    void controllerNumberEntry() {
+        QWidget window;
+        QVBoxLayout column(&window);
+        QSpinBox spin;
+        spin.setRange(-10, 500);
+        QPushButton first(u"First"_s);
+        QLineEdit digits, text;
+        digits.setInputMethodHints(Qt::ImhDigitsOnly);
+        for (QWidget* field : std::initializer_list<QWidget*>{&first, &spin, &digits, &text}) {
+            column.addWidget(field);
+        }
+        Show(window, {1194, 834});
+        BigPictureNav nav(&window);
+        nav.SetEnabled(true);
+        for (QWidget* field : std::initializer_list<QWidget*>{&spin, &digits, &text}) {
+            const bool number = field != &text;
+            QVERIFY(nav.HandleAction(NavAction::Down));
+            QCOMPARE(QApplication::focusWidget(), field);
+            QVERIFY(nav.HandleAction(NavAction::Confirm));
+            QTRY_VERIFY(QApplication::activeModalWidget());
+            auto* keyboard = QApplication::activeModalWidget();
+            QTRY_COMPARE(QApplication::focusWidget(), Button(*keyboard, number ? u"1" : u"q"));
+            for (const auto* key : {u"q", u".", u"Space", u"Shift"}) {
+                QCOMPARE(Button(*keyboard, key)->isEnabled(), !number);
+            }
+            for (const auto* key : {u"0", u"-", u"Clear", u"OK", u"Cancel"}) {
+                QVERIFY(Button(*keyboard, key)->isEnabled());
+            }
+            QVERIFY(nav.HandleAction(NavAction::Confirm));
+            Button(*keyboard, u"OK")->click();
+            QTRY_VERIFY(!QApplication::activeModalWidget());
+            QTRY_VERIFY(field->hasFocus());
+        }
+        QCOMPARE(spin.value(), 1); // Moving to it selected the 0 it had
+        QCOMPARE(digits.text(), u"1"_s);
+        QCOMPARE(text.text(), u"q"_s);
     }
 
     void nestedMenuRestoresGuideBeforeLibrary() {

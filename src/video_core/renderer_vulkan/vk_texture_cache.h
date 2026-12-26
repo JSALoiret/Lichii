@@ -206,6 +206,7 @@ public:
 
     bool CanDownloadMsaa(const VideoCommon::ImageInfo& info) const;
 
+    /// Null when the device has no memory for it.
     [[nodiscard]] VkImage AcquireMsaaScratchImage(const VkImageCreateInfo& image_ci);
 
     void ReleaseMsaaScratchImage(VkImage image);
@@ -242,7 +243,9 @@ public:
 
     void ReinterpretImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
-    [[nodiscard]] ByteAddressedShadow CreateByteAddressedShadow(const ImageView& view);
+    /// Nothing when the device has no memory for the R32 image.
+    [[nodiscard]] std::optional<ByteAddressedShadow> CreateByteAddressedShadow(
+        const ImageView& view);
 
     void RetireByteAddressedShadow(const ByteAddressedShadow& shadow);
 
@@ -815,6 +818,15 @@ public:
 
     void DownloadMemory(const StagingBufferRef& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
+
+    /// DownloadMemory, or false with nothing recorded and the image as it was when there is no
+    /// memory for the buffer a depth and stencil image is packed in.
+    [[nodiscard]] bool TryDownloadMemory(const StagingBufferRef& map,
+                                         std::span<const VideoCommon::BufferImageCopy> copies);
+
+    [[nodiscard]] bool TryDownloadMemory(std::span<VkBuffer> buffers, std::span<size_t> offsets,
+                                         std::span<const VideoCommon::BufferImageCopy> copies,
+                                         std::optional<bool> stencil_low_override = std::nullopt);
 
     [[nodiscard]] bool CanPackDepthStencil() const;
 

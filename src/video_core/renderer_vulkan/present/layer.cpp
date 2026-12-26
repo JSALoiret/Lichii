@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cmath>
+#include <utility>
 #include <variant>
 #include "video_core/present.h"
 #include "video_core/renderer_vulkan/present/anti_alias_pass.h"
@@ -12,6 +14,7 @@
 #undef BadValue
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
+#include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/renderer_vulkan/present/fsr.h"
@@ -62,6 +65,15 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
                           static_cast<u32>(framebuffer.pixel_format));
         return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
     }
+}
+
+/// Whether the shown part of the picture has more columns or rows than its place in the window.
+bool IsReduced(const VkExtent2D& picture, const Common::Rectangle<f32>& crop,
+               const Common::Rectangle<u32>& screen) {
+    const f32 width = std::abs(crop.right - crop.left) * static_cast<f32>(picture.width);
+    const f32 height = std::abs(crop.bottom - crop.top) * static_cast<f32>(picture.height);
+    return std::lround(width) > static_cast<long>(screen.GetWidth()) ||
+           std::lround(height) > static_cast<long>(screen.GetHeight());
 }
 
 } // Anonymous namespace
@@ -118,7 +130,7 @@ Layer::DirectSource Layer::PrepareDirectSource(const Device& device,
     };
 }
 
-void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
+bool Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
                           VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                           VkSampler sampler, size_t image_index,
                           const Tegra::FramebufferConfig& framebuffer,
@@ -196,7 +208,19 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         .height = scaled_height,
     };
 
-    if (!already_upscaled && !hdr_output) {
+    const bool has_fsr =
+        std::holds_alternative<FSR>(sr_filter) || std::holds_alternative<FSR3>(sr_filter);
+    const bool reduce = has_fsr && !already_upscaled && !hdr_output &&
+                        IsReduced(render_extent, crop_rect, layout.screen);
+
+    if (reduce && !std::exchange(reduce_logged, true)) {
+        LOG_INFO(Render_Vulkan, "FSR 1 left out: a {}x{} picture (crop {:.3f}x{:.3f}) shown at {}x{}",
+                 scaled_width, scaled_height, std::abs(crop_rect.right - crop_rect.left),
+                 std::abs(crop_rect.bottom - crop_rect.top), layout.screen.GetWidth(),
+                 layout.screen.GetHeight());
+    }
+
+    if (!already_upscaled && !hdr_output && !reduce) {
         if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
             source_image_view = fsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
@@ -218,6 +242,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
 
     UpdateDescriptorSet(device, source_image_view, sampler, image_index);
     *out_descriptor_set = descriptor_sets[image_index];
+    return reduce;
 }
 
 void Layer::CreateDescriptorPool(const Device& device) {
