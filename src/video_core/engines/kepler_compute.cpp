@@ -28,6 +28,7 @@
 #include "video_core/legends_za_upscale.h"
 #include "video_core/scarlet_upscale.h"
 #include "video_core/front_qmd.h"
+#include "video_core/lichii_tune.h"
 #include "video_core/nx2_compute_writes.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2.h"
@@ -624,6 +625,9 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
 }
 
 void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
+    if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
+        std::fprintf(VideoCommon::LichiiTune::order_trace, "M %x %x\n", method, method_argument);
+    }
     if (front_macros && !VideoCommon::GpuSplit::OnBackThread()) {
         ReleaseFront();
     }
@@ -724,6 +728,12 @@ void KeplerCompute::CallMultiMethod(Core::System& system, u32 method, const u32*
 /// Set up the compute registers from the native descriptor and submit the dispatch.
 /// Returns true if the dispatch was submitted, skipped, or replaced.
 bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor) {
+    if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
+        std::fprintf(VideoCommon::LichiiTune::order_trace, "D %x_%08x deps=%u w16=%x rel=%d%d%d grid=%x,%x,%x\n",
+                     descriptor[49], descriptor[48], (descriptor[4] >> 14) & 0xffff, descriptor[16],
+                     (descriptor[25] >> 23) & 1, (descriptor[29] >> 23) & 1, (descriptor[53] >> 23) & 1,
+                     descriptor[12], descriptor[13], descriptor[14]);
+    }
     // A native launch consumes the uploads made for it (the register launch does the same).
     uploads.clear();
     // A grid of GPU-written list words (Nx2ListIndirect): one slot's three words, which the host

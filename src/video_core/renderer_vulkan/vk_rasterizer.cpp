@@ -6060,6 +6060,9 @@ void RasterizerVulkan::FlushAndInvalidateRegion(DAddr addr, u64 size,
 }
 
 void RasterizerVulkan::WaitForIdle() {
+    if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
+        std::fprintf(VideoCommon::LichiiTune::order_trace, "WFI\n");
+    }
     // EDEN_NX2_RENDER_POST_WFI: with no report since the last lent fence (whose commit synced
     // the queries), no streamer has a sync pending and NotifyWFI leaves the back's buffer cache
     // alone: the rest is GPURender's recording.

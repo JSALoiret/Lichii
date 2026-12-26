@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 
 #include "common/common_types.h"
@@ -18,6 +19,12 @@ inline std::atomic<s64> fence_us{-1};
 inline std::atomic<u32> draws{0};
 /// Submit early when the GPU is idle.
 inline std::atomic<bool> idle_gpu{true};
+
+/// LICHII_ORDER_TRACE=<file>: what the guest sends around its dispatches (measurements only).
+inline std::FILE* const order_trace = [] {
+    const char* const path = std::getenv("LICHII_ORDER_TRACE");
+    return path != nullptr ? std::fopen(path, "wb") : nullptr;
+}();
 
 inline s64 EnvInt(const char* name, s64 fallback) {
     const char* const value = std::getenv(name);

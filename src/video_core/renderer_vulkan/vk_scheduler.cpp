@@ -929,6 +929,9 @@ void Scheduler::TraceShader(u64 hash, u32 stage) {
 }
 
 void Scheduler::TraceGraphicsPipeline(const std::array<u64, 6>& hashes) {
+    if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
+        std::fprintf(VideoCommon::LichiiTune::order_trace, "G\n");
+    }
     JoinRecorders();
     if (!trace_work_pool) {
         return;
@@ -951,6 +954,10 @@ void Scheduler::TraceGraphicsPipeline(const std::array<u64, 6>& hashes) {
 }
 
 void Scheduler::TraceComputePipeline(u64 hash) {
+    if (VideoCommon::LichiiTune::order_trace != nullptr) [[unlikely]] {
+        std::fprintf(VideoCommon::LichiiTune::order_trace, "P %016llx\n",
+                     static_cast<unsigned long long>(hash));
+    }
     JoinRecorders();
     if (!trace_work_pool) {
         return;
