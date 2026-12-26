@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <algorithm>
@@ -1181,6 +1182,33 @@ void Scheduler::ReportSiteTimes(const std::vector<u64>& submission_begin,
         sizeof(Result), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
     if (result != VK_SUCCESS) {
         return;
+    }
+    // LICHII_SITE_DUMP=<file>: every marker's time in ns, to lay over the counters another program
+    // samples. S lines are submissions (begin, end), C lines commands (time, submission, site).
+    static std::FILE* const dump = [] {
+        const char* const path = std::getenv("LICHII_SITE_DUMP");
+        return path != nullptr ? std::fopen(path, "wb") : nullptr;
+    }();
+    if (dump != nullptr) {
+        const auto ns = [this](u64 ticks) {
+            return static_cast<double>(ticks) * trace_timestamp_period;
+        };
+        std::fprintf(dump, "F %llu\n", static_cast<unsigned long long>(trace_sample_frame));
+        for (size_t i = 0; i < submission_begin.size(); ++i) {
+            std::fprintf(dump, "S %zu %.0f %.0f\n", i, ns(submission_begin[i]),
+                         ns(submission_end[i]));
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const SiteTrace& site = trace_site_items[i];
+            if (results[i].available == 0 || site.file == nullptr) {
+                continue;
+            }
+            std::string_view file{site.file};
+            file.remove_prefix(file.find_last_of("/\\") + 1);
+            std::fprintf(dump, "C %.0f %u %.*s:%u\n", ns(results[i].timestamp), site.submission,
+                         static_cast<int>(file.size()), file.data(), site.line);
+        }
+        std::fflush(dump);
     }
     const auto to_ms = [this](u64 begin, u64 end) {
         return static_cast<double>(
