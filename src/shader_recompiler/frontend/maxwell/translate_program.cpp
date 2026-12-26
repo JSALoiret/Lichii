@@ -628,6 +628,15 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     if (Settings::values.resolution_info.active) {
         Optimization::RescalingPass(program);
     }
+    // LICHII_UNIFORM_SHUFFLE=1. After the passes that recognize shuffles, before the information of
+    // the program is collected: one without shuffles left may run at any width.
+    static const bool uniform_shuffle{[] {
+        const char* const value{std::getenv("LICHII_UNIFORM_SHUFFLE")};
+        return value != nullptr && *value == '1';
+    }()};
+    if (uniform_shuffle) {
+        Optimization::UniformShufflePass(program);
+    }
     // Before dead code elimination, so the values only those stores used go too
     RemoveTessellationControlRasterOutputs(program);
     Optimization::DeadCodeEliminationPass(program);
