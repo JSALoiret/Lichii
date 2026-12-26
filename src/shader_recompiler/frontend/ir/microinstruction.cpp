@@ -332,6 +332,17 @@ Value Inst::PhiOperand(const Value& value) {
     return value.IsImmediate() && !value.IsEmpty() ? value.Resolve() : value;
 }
 
+void Inst::ReplacePhiBlock(Block* block, Block* replacement) {
+    if (op != Opcode::Phi) {
+        throw LogicError("{} is not a Phi instruction", op);
+    }
+    for (auto& operand : phi_args) {
+        if (operand.first == block) {
+            operand.first = replacement;
+        }
+    }
+}
+
 void Inst::AddPhiOperand(Block* predecessor, const Value& value) {
     if (!value.IsImmediate()) {
         Use(value);

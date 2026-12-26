@@ -51,6 +51,10 @@ public:
     /// Adds a new branch to this basic block.
     void AddBranch(Block* block);
 
+    /// Takes the instructions of the two blocks of an if without an else that ends this block, and
+    /// the successors of `merge`. The phis of `merge` have to be gone.
+    void AbsorbSelection(Block& body, Block& merge);
+
     /// Gets a mutable reference to the instruction list for this basic block.
     [[nodiscard]] InstructionList& Instructions() noexcept {
         return instructions;

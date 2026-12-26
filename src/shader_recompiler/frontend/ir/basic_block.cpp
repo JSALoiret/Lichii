@@ -52,6 +52,24 @@ void Block::AddBranch(Block* block) {
     block->imm_predecessors.push_back(this);
 }
 
+void Block::AbsorbSelection(Block& body, Block& merge) {
+    instructions.splice(instructions.end(), body.instructions);
+    instructions.splice(instructions.end(), merge.instructions);
+    imm_successors = std::move(merge.imm_successors);
+    body.imm_predecessors.clear();
+    body.imm_successors.clear();
+    merge.imm_predecessors.clear();
+    merge.imm_successors.clear();
+    for (Block* const successor : imm_successors) {
+        std::ranges::replace(successor->imm_predecessors, &merge, this);
+        for (Inst& inst : successor->instructions) {
+            if (inst.GetOpcode() == Opcode::Phi) {
+                inst.ReplacePhiBlock(&merge, this);
+            }
+        }
+    }
+}
+
 static std::string BlockToIndex(const std::map<const Block*, size_t>& block_to_index,
                                 Block* block) {
     if (const auto it{block_to_index.find(block)}; it != block_to_index.end()) {

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <bitset>
 #include <memory>
@@ -630,6 +631,15 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     // Before dead code elimination, so the values only those stores used go too
     RemoveTessellationControlRasterOutputs(program);
     Optimization::DeadCodeEliminationPass(program);
+    // LICHII_IF_CONVERT=<n>: branches of up to n plain operations become selects
+    static const int if_conversion_cost{[] {
+        const char* const value{std::getenv("LICHII_IF_CONVERT")};
+        return value ? std::atoi(value) : 0;
+    }()};
+    if (if_conversion_cost > 0) {
+        Optimization::IfConversionPass(program, if_conversion_cost);
+        Optimization::DeadCodeEliminationPass(program);
+    }
     // After dead code elimination, so loads it removes get no barrier
     Optimization::WarpSharedOrderPass(program);
     TightenOutputVertices(program);
