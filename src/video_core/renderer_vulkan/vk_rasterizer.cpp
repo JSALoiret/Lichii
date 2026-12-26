@@ -4458,7 +4458,8 @@ void RasterizerVulkan::DispatchCompute() {
     if (!can_replace) {
         TryOcarinaUpscale(*pipeline, native_key, false);
     }
-    if (DispatchOrder::enabled && OcarinaTemporalEnabled()) {
+    if (DispatchOrder::enabled && native_key == VideoCommon::OcarinaDepthReaderKey &&
+        OcarinaTemporalEnabled()) {
         scheduler.Record([](vk::CommandBuffer) { DispatchOrder::NoteWork(); });
     }
 
