@@ -1208,6 +1208,25 @@ TEST_CASE("8x8x8 cooperative HMMA self-test shader runs the tile lowering",
     }
 }
 
+TEST_CASE("8x8x16 cooperative HMMA keeps the driver from folding its fp16 rounding",
+          "[video_core][tensor][ampere]") {
+    // Mesa drops an fp32 -> fp16 -> fp32 pair unless both conversions are NoContraction.
+    const auto code = Backend::SPIRV::EmitCooperativeHmmaTileTest(0x00010600U, true);
+    REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 4);
+    std::set<u32> exact;
+    for (const auto& words : Instructions(code, 71)) { // OpDecorate
+        if (words.size() == 2 && words[1] == 42) {     // NoContraction
+            exact.insert(words[0]);
+        }
+    }
+    const auto conversions = Instructions(code, 115); // OpFConvert
+    // C and D once per 8-row half, and the rounding between the K=8 groups down and up.
+    REQUIRE(conversions.size() == 8);
+    for (const auto& words : conversions) {
+        CHECK(exact.contains(words[1]));
+    }
+}
+
 TEST_CASE("Captured Bananza matrix shaders lower without an environment override",
           "[video_core][tensor][ampere]") {
     TensorMode mode{nullptr};
