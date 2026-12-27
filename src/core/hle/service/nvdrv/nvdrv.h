@@ -9,6 +9,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include "common/container/unordered_map.h"
@@ -64,10 +65,7 @@ public:
     /// Returns a pointer to one of the available devices, identified by its name.
     template <typename T>
     std::shared_ptr<T> GetDevice(DeviceFD fd) {
-        auto itr = open_files.find(fd);
-        if (itr == open_files.end())
-            return nullptr;
-        return std::static_pointer_cast<T>(itr->second);
+        return std::static_pointer_cast<T>(FindDevice(fd));
     }
 
     NvResult VerifyFD(DeviceFD fd) const;
@@ -101,7 +99,15 @@ private:
     std::function<std::shared_ptr<Devices::nvdevice>(DeviceFD, const std::string&)> nx2_stub_builder;
     NvCore::Container container;
 
-    /// Id to use for the next open file descriptor.
+    /// The device open as fd, or null.
+    [[nodiscard]] std::shared_ptr<Devices::nvdevice> FindDevice(DeviceFD fd) const;
+
+    /// Guards next_fd and open_files: sessions on different server threads share the module. It is
+    /// not held while a device handles a call.
+    mutable std::mutex open_files_mutex;
+
+    /// Id to use for the next open file descriptor. A closed one is never given out again: a late
+    /// close, or a VIC that still names its decoder, would reach another device.
     DeviceFD next_fd = 1;
 
     using FilesContainerType = ::Common::unordered_map<DeviceFD, std::shared_ptr<Devices::nvdevice>>;

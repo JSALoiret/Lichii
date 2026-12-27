@@ -1869,6 +1869,9 @@ Texture::TSCEntry Maxwell3D::GetTSCEntry(u32 tsc_index) const {
 
 u32 Maxwell3D::GetRegisterValue(u32 method) const {
     ASSERT(method < Regs::NUM_REGS && "Invalid Maxwell3D register");
+    if (method >= Regs::NUM_REGS) {
+        return 0;
+    }
     return regs.reg_array[method];
 }
 

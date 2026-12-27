@@ -26,6 +26,7 @@
 #include "core/file_sys/vfs/vfs_vector.h"
 #include "core/hle/ipc.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_resource_limit.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_server_session.h"
 #include "core/hle/kernel/k_thread.h"
@@ -479,6 +480,56 @@ TEST_CASE("The HOME Menu lists game list applications next to installed ones",
     system.Kernel().SetCurrentEmuThread(nullptr);
     system.Kernel().UnregisterKernelObject(&*thread);
     thread.reset();
+}
+
+TEST_CASE("HOME can retry an applet launch after a resource limit becomes available",
+          "[core][am][home_menu][resource_limit]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+
+    std::vector<Kernel::KResourceLimit*> limits;
+    SCOPE_EXIT {
+        for (auto* limit : limits) {
+            limit->Close(kernel);
+        }
+    };
+    while (auto* limit = Kernel::KResourceLimit::Create(kernel)) {
+        limit->Initialize();
+        limits.push_back(limit);
+    }
+    REQUIRE_FALSE(limits.empty());
+
+    constexpr auto applet_id = static_cast<u64>(AppletProgramId::MiiEdit);
+    Loader::AppLoader_DeconstructedRomDirectory loader{
+        MakeHomeExeFS(false, applet_id, FileSys::PoolPartition::Applet)};
+    Service::Process process{system};
+    Loader::ResultStatus status{};
+    const auto initial_count = kernel.GetProcessList().size();
+    for (size_t i = 0; i < Kernel::KProcess::GetSlabHeapSize(kernel); ++i) {
+        REQUIRE_FALSE(process.Initialize(loader, status));
+        REQUIRE(status == Loader::ResultStatus::ErrorUnableToParseKernelMetadata);
+        REQUIRE_FALSE(process.IsInitialized());
+    }
+    CHECK(kernel.GetProcessList().size() == initial_count);
+
+    limits.back()->Close(kernel);
+    limits.pop_back();
+    REQUIRE(process.Initialize(loader, status));
+    CHECK(status == Loader::ResultStatus::Success);
+    CHECK(process.GetProgramId() == applet_id);
+    CHECK(kernel.GetProcessList().size() == initial_count + 1);
 }
 
 TEST_CASE("The native HOME executable ignores a conflicting shared update",

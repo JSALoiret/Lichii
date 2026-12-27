@@ -24,8 +24,8 @@ constexpr u32 WarmCacheVersion = VideoCommon::VulkanPipelineCacheVersion;
 /// What the builder finds in the game files, recorded in the precache's count file. A file built by
 /// an older builder is built again at launch (WarmFilesStale). 2: Mario Kart World's .esetb
 /// effects. 3: .ptcl particle effects (Fire Emblem). 4: bare programs in the zstd frames of asset
-/// packs (Kirby Air Riders).
-constexpr u32 WarmBuilderVersion = 4;
+/// packs (Kirby Air Riders). 5: NDSR upscaler packs (Donkey Kong Bananza).
+constexpr u32 WarmBuilderVersion = 5;
 
 using ComputeKey = std::array<u8, 24>;
 

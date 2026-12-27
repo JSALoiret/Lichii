@@ -169,8 +169,8 @@ struct Program {
 };
 
 /// The ways the routes are emitted: each buffer searched in turn, the buffer selected (as for
-/// NVIDIA's proprietary driver), selected with single-candidate routes kept (its compute programs),
-/// and without descriptor aliasing
+/// NVIDIA's proprietary driver), selected with single-candidate routes kept (its compute, task,
+/// mesh, vertex and fragment programs), and without descriptor aliasing
 Profile RouteProfile(int variant) {
     Profile profile{};
     profile.supported_spirv = 0x00010300;

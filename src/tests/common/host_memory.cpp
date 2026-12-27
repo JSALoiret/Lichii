@@ -16,6 +16,12 @@
 #ifdef __linux__
 #include <fstream>
 #include <string>
+#ifdef LICHII_ENABLE_VTX_HLE
+#include <barrier>
+#include <fcntl.h>
+#include <sys/uio.h>
+#include "common/scope_exit.h"
+#endif
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -39,6 +45,61 @@ static constexpr size_t VIRTUAL_SIZE = 1ULL << 39;
 static constexpr size_t BACKING_SIZE = 4_GiB;
 static constexpr auto PERMS = Common::MemoryPermission::ReadWrite;
 static constexpr auto HEAP = false;
+
+#if defined(LICHII_ENABLE_VTX_HLE) && defined(__linux__)
+TEST_CASE("HostMemory: pinned host ranges are not punched", "[common][page_tracker]") {
+    HostMemory mem(1_MiB, 64_MiB);
+    auto* const base = mem.BackingBasePointer();
+    REQUIRE(base);
+    REQUIRE_FALSE(mem.PinHostRange(base, 0));
+    REQUIRE_FALSE(mem.PinHostRange(base + 1_MiB - 1, 2));
+    REQUIRE(mem.PinHostRange(base + 64_KiB - 1, 2));
+    REQUIRE(mem.PinHostRange(base, 4096));
+    mem.UnpinHostRange(base, 4096);
+
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    SCOPE_EXIT {
+        close(fds[0]);
+        close(fds[1]);
+    };
+    // The pipe holds the original physical page just as an external host import would.
+    base[0] = 0x42;
+    iovec iov{.iov_base = base, .iov_len = 1};
+    REQUIRE(vmsplice(fds[1], &iov, 1, 0) == 1);
+    mem.MarkDirty(0, 64_KiB);
+    mem.ClearBackingRegion(0, 64_KiB, 0);
+    REQUIRE(base[0] == 0);
+    u8 observed{};
+    REQUIRE(read(fds[0], &observed, 1) == 1);
+    CHECK(observed == 0);
+    mem.UnpinHostRange(base + 64_KiB - 1, 2);
+
+    constexpr int rounds = 64;
+    std::barrier gate{2};
+    std::jthread clearer([&] {
+        for (int i = 0; i < rounds; ++i) {
+            mem.MarkDirty(0, 64_KiB);
+            gate.arrive_and_wait();
+            mem.ClearBackingRegion(0, 64_KiB, 0);
+            gate.arrive_and_wait();
+        }
+    });
+    bool coherent = true;
+    for (int i = 0; i < rounds; ++i) {
+        gate.arrive_and_wait();
+        const bool pinned = mem.PinHostRange(base, 4096);
+        const auto bytes = vmsplice(fds[1], &iov, 1, 0);
+        gate.arrive_and_wait();
+        base[0] = static_cast<u8>(i + 1);
+        coherent &= bytes == 1 && read(fds[0], &observed, 1) == 1 && observed == base[0] && pinned;
+        if (pinned) {
+            mem.UnpinHostRange(base, 4096);
+        }
+    }
+    CHECK(coherent);
+}
+#endif
 
 static bool MapsSingleGuestPages() {
 #ifdef _WIN32

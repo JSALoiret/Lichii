@@ -376,10 +376,20 @@ void BufferArena::Play() {
     play.Clear();
 }
 
-void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
-                                u32 ensure_vertex_mask) {
+void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp) {
     PlayWriteWait(commands.WriteWait());
+    MapCollected(stamp);
+    if (!commands.Empty()) {
+        PlayRecords(commands);
+    }
+}
+
+void BufferArena::MapCollected(u64 stamp) {
     clock.Map(stamp, scheduler.CurrentTick());
+}
+
+void BufferArena::PlayDrawCommands(const VideoCommon::CommandArena& commands,
+                                   u32 ensure_vertex_mask) {
     std::optional<VertexReads> deferred_reads;
     if (!commands.Empty()) {
         PlayRecords(commands, ensure_vertex_mask != 0 ? &deferred_reads : nullptr);
@@ -390,6 +400,16 @@ void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 s
     if (deferred_reads) {
         Exec(*deferred_reads, {});
     }
+}
+
+void BufferArena::BindDrawBuffersAgain(const VideoCommon::CommandArena& commands,
+                                       u32 ensure_vertex_mask) {
+    commands.ForEach([this](u16 kind, const u8* record) {
+        if (static_cast<Op>(kind) == Op::BindIndex) {
+            Exec(VideoCommon::CommandArena::Body<BindIndexBody>(record), {});
+        }
+    });
+    RebindVerticesIfNewCommandBuffer(ensure_vertex_mask);
 }
 
 void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {

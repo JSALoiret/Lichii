@@ -9,6 +9,7 @@
 #include <bit>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/tests/A64/testenv.h"
@@ -41,6 +42,51 @@ TEST_CASE("A64: ADD", "[a64]") {
     REQUIRE(jit.GetRegister(1) == 1);
     REQUIRE(jit.GetRegister(2) == 2);
     REQUIRE(jit.GetPC() == 4);
+}
+
+TEST_CASE("A64: ADC and SBC keep the carry when constants cancel", "[a64][jit-carry]") {
+    A64TestEnv env;
+    A64::UserConfig config{};
+    config.callbacks = &env;
+    A64::Jit jit{config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    const auto emit = [&]<typename Reg>(Reg input) {
+        code.ADD(Reg{4}, input, 1);
+        code.MOVN(Reg{5}, 0);
+        code.CMP(Reg{1}, Reg{2});
+        code.ADC(Reg{3}, Reg{4}, Reg{5});
+        code.ADCS(Reg{6}, Reg{4}, Reg{5});
+        code.MRS(X7, oaknut::SystemReg::NZCV);
+
+        code.SUB(Reg{4}, input, 1);
+        code.CMP(Reg{1}, Reg{2});
+        code.SBC(Reg{8}, Reg{4}, Reg{5});
+        code.SBCS(Reg{9}, Reg{4}, Reg{5});
+    };
+    const bool wide = GENERATE(false, true);
+    if (wide) {
+        emit(X0);
+    } else {
+        emit(W0);
+    }
+
+    for (const u64 carry : {0u, 1u}) {
+        CAPTURE(wide, carry);
+        jit.SetPC(0);
+        jit.SetRegister(0, wide ? 42 : 0xFFFF'FFFF'0000'002A);
+        jit.SetRegister(1, carry);
+        jit.SetRegister(2, 1);
+        env.ticks_left = env.code_mem.size();
+        CheckedRun([&]() { jit.Run(); });
+
+        CHECK(jit.GetRegister(3) == 42 + carry);
+        CHECK(jit.GetRegister(6) == 42 + carry);
+        CHECK(jit.GetRegister(7) == 0x20000000);
+        CHECK(jit.GetRegister(8) == 41 + carry);
+        CHECK(jit.GetRegister(9) == 41 + carry);
+        CHECK((jit.GetPstate() & 0xF0000000) == 0);
+    }
 }
 
 TEST_CASE("A64: ADD{V,P}", "[a64]") {

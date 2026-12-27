@@ -128,6 +128,13 @@ void GenerateRandom(std::span<u64> out_random) {
 
 } // namespace
 
+void KProcess::Destroy(KernelCore& kernel) {
+    if (!IsInitialized()) {
+        m_memory.Release();
+    }
+    KAutoObjectWithSlabHeapAndContainer::Destroy(kernel);
+}
+
 void KProcess::Finalize(KernelCore& kernel) {
     // Delete the process local region.
     this->DeleteThreadLocalRegion(kernel, m_plr_address);
@@ -1210,6 +1217,7 @@ Result KProcess::LoadFromMetadata(KernelCore& kernel, const FileSys::ProgramMeta
     const auto physical_memory_size = kernel.MemoryManager().GetSize(pool);
     auto* res_limit =
         Kernel::CreateResourceLimitForProcess(kernel.System(), physical_memory_size);
+    R_UNLESS(res_limit != nullptr, ResultOutOfResource);
 
     // Ensure we maintain a clean state on exit.
     SCOPE_EXIT {

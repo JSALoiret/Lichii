@@ -3580,6 +3580,10 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
     if (held < dest_end) {
         ClearStale(held, dest_end - held);
     }
+    // DMACopy copies one span from the first page of each side: over split pages the buffers get
+    // bytes that aren't the copy's, or get them where the copy doesn't reach.
+    const bool one_span = gpu_memory->IsContinuousRange(src_addr, size) &&
+                          gpu_memory->IsContinuousRange(dest_addr, size);
     ForEachImageInRegion(*dest, size, [&](ImageId image_id, Image& image) {
         // An upload would take bytes guest memory doesn't hold.
         const bool takes_unheld = std::ranges::any_of(unheld, [&image](const auto& range) {
@@ -3590,8 +3594,42 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
                                         (image.cpu_addr < *dest || image.cpu_addr_end > dest_end);
         if (!takes_unheld && !keeps_gpu_contents) {
             MarkImageWritten(image_id, image, *dest, size);
+        } else if (!one_span) {
+            // The buffer lost what it had of the image: the next dispatch takes it from there again
+            image.buffer_tick = 0;
         }
     });
+    if (one_span) {
+        NoteBufferReplaced(dest_addr, size);
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteBufferReplaced(GPUVAddr gpu_addr, size_t size) {
+    // Guest memory isn't written at all by a range that leaves the address space
+    if (!gpu_memory->IsWithinGPUAddressRange(gpu_addr + size - 1)) {
+        return;
+    }
+    auto spans = gpu_memory->GetSubmappedDeviceRange(gpu_addr, size);
+    std::ranges::sort(spans);
+    for (size_t index = 0; index < spans.size();) {
+        // Those that touch are one span to the images
+        const DAddr begin = spans[index].first;
+        DAddr end = begin + spans[index].second;
+        for (++index; index < spans.size() && spans[index].first <= end; ++index) {
+            end = (std::max)(end, spans[index].first + spans[index].second);
+        }
+        ForEachImageInRegion(begin, end - begin, [&](ImageId, Image& image) {
+            if (begin <= image.cpu_addr && image.cpu_addr_end <= end) {
+                image.buffer_tick = modification_tick;
+            }
+        });
+    }
+}
+
+template <class P>
+void TextureCache<P>::ForgetBufferContents(DAddr device_addr, size_t size) {
+    ForEachImageInRegion(device_addr, size, [](ImageId, Image& image) { image.buffer_tick = 0; });
 }
 
 template <class P>
@@ -3616,7 +3654,9 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
                 return;
             }
-            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+            // The others are left as they are, scaled up if they were
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size &&
+                runtime.CanCopyComputeStorage(image)) {
                 covered.push_back(image_id);
             }
         });
@@ -3627,7 +3667,6 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             return slot_images[lhs].guest_size_bytes > slot_images[rhs].guest_size_bytes;
         });
         boost::container::small_vector<ImageId, 4> prepared;
-        bool recorded = false;
         for (const ImageId image_id : covered) {
             Image& image = slot_images[image_id];
             const bool subsumed_by_alias =
@@ -3641,6 +3680,7 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
                     });
                 });
             if (subsumed_by_alias) {
+                image.buffer_tick = modification_tick;
                 continue;
             }
             const bool has_newer_clean_alias =
@@ -3684,7 +3724,10 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
                 }
                 SynchronizeAliases(image_id);
             }
-            if (False(image.flags & ImageFlagBits::GpuModified)) {
+            // The buffer may hold newer bytes than an image nothing wrote since it was copied there
+            // or from there: DMA fills and copies and other shaders' writes only reach the buffer.
+            if (False(image.flags & ImageFlagBits::GpuModified) ||
+                image.modification_tick <= image.buffer_tick) {
                 continue;
             }
             ScaleDown(image);
@@ -3692,10 +3735,10 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
             if (runtime.CopyImageToBufferForCompute(image, dst_buffer, img_offset,
                                                     image.guest_size_bytes)) {
                 prepared.push_back(image_id);
-                recorded = true;
+                image.buffer_tick = modification_tick;
             }
         }
-        return recorded;
+        return !prepared.empty();
     } else {
         return false;
     }
@@ -3723,7 +3766,9 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
             if (!exact_size && image.cpu_addr != device_addr && image.gpu_addr != gpu_addr) {
                 return;
             }
-            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size) {
+            // The others are left as they are, scaled up if they were
+            if (device_addr <= image.cpu_addr && image.cpu_addr_end - device_addr <= write_size &&
+                runtime.CanCopyComputeStorage(image)) {
                 covered.push_back(image_id);
             }
         });
@@ -3749,6 +3794,8 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                     });
                 });
             if (subsumed_by_alias) {
+                // Its alias's contents, which the buffer has, are what it will take.
+                image.buffer_tick = modification_tick;
                 continue;
             }
             ScaleDown(image);
@@ -3766,6 +3813,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
                 TrackImage(image, image_id);
             }
             MarkModification(image);
+            image.buffer_tick = modification_tick;
         }
     }
 }
@@ -4008,14 +4056,40 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
 }
 
 template <class P>
-void TextureCache<P>::UnmapMemory(DAddr cpu_addr, size_t size) {
+void TextureCache<P>::UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size) {
+    {
+        std::scoped_lock lock{mutex};
+        if (TryUnmapMemory(cpu_addr, size, GpuSplit::OwnsScheduler())) {
+            return;
+        }
+    }
+    RunOnSchedulerOwner(gpu, [this, cpu_addr, size] {
+        std::scoped_lock lock{mutex};
+        (void)TryUnmapMemory(cpu_addr, size, true);
+    });
+}
+
+template <class P>
+bool TextureCache<P>::TryUnmapMemory(DAddr cpu_addr, size_t size, bool owns_scheduler) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::UnmapMemory");
+    boost::container::small_vector<ImageId, 16> deleted_images;
+    bool has_framebuffer = false;
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image& image) {
+        deleted_images.push_back(id);
+        const auto in_framebuffer = [this](ImageViewId view_id) {
+            return view_framebuffers.contains(view_id);
+        };
+        has_framebuffer |= std::ranges::any_of(image.image_view_ids, in_framebuffer) ||
+                           std::ranges::any_of(image.alternate_image_view_ids, in_framebuffer);
+    });
+    // Removing a framebuffer lands its deferred clear, which records commands.
+    if (has_framebuffer && !owns_scheduler) {
+        return false;
+    }
     ForgetReadTraps(cpu_addr, size);
     if (!async_overlap_downloads.empty()) {
         CancelAsyncOverlapDownloads(cpu_addr, size);
     }
-    boost::container::small_vector<ImageId, 16> deleted_images;
-    ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
         if (True(image.flags & ImageFlagBits::Tracked)) {
@@ -4026,6 +4100,7 @@ void TextureCache<P>::UnmapMemory(DAddr cpu_addr, size_t size) {
         DeleteImage(id);
     }
     ClearStale(cpu_addr, size);
+    return true;
 }
 
 template <class P>
@@ -4036,20 +4111,25 @@ void TextureCache<P>::UnmapGPUMemory(Tegra::GPU& gpu, size_t as_id, GPUVAddr gpu
             return;
         }
     }
-    const auto preserve = [this, as_id, gpu_addr, size] {
+    RunOnSchedulerOwner(gpu, [this, as_id, gpu_addr, size] {
         std::scoped_lock lock{mutex};
         (void)TryUnmapGPUMemory(as_id, gpu_addr, size, true);
-    };
+    });
+}
+
+template <class P>
+template <typename Func>
+void TextureCache<P>::RunOnSchedulerOwner(Tegra::GPU& gpu, Func func) {
     if (GpuSplit::OnGpuThread()) {
-        GpuSplit::Get().Run([preserve] {
+        GpuSplit::Get().Run([func] {
             if (GpuSplit::LendsToRender()) {
-                GpuSplit::Get().LendRender([&] { preserve(); });
+                GpuSplit::Get().LendRender([&] { func(); });
             } else {
-                preserve();
+                func();
             }
         }, DrainSite::Map);
     } else {
-        (void)gpu.RunOnGpuThreadSync(preserve);
+        (void)gpu.RunOnGpuThreadSync(func);
     }
 }
 
@@ -8471,7 +8551,6 @@ void TextureCache<P>::MarkRenderTargetsDirty() {
 
 template <class P>
 void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_views) {
-    runtime.FlushDeferredClear();
     const auto detach_view = [this](ImageViewId view_id, const RenderTargets& key) {
         if (!view_id) {
             return;
@@ -8506,6 +8585,7 @@ void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_vi
             }
             const FramebufferId framebuffer_id = fb_it->second;
             ASSERT(framebuffer_id);
+            runtime.FlushDeferredClear();
             if (framebuffer_id == last_framebuffer_id) {
                 last_framebuffer_id = {};
                 last_framebuffer_serial = 0;

@@ -250,6 +250,45 @@ TEST_CASE("A report tells graphics load from no measurement", "[core][nx2_report
     REQUIRE(load["samples"][0]["s_ago"] == 9.0);
 }
 
+TEST_CASE("A report identifies GPU samples already available at the key press", "[core][nx2_report]") {
+    const s64 now = Activity::NowNs() + 2000 * Second;
+    Activity::NoteGpuSample({now - 30'000'000, now - 10'000'000, 5'000'000});
+    const auto load = Core::Nx2Debug::GpuLoadReport(now - Second, now);
+    REQUIRE(load.at("window") == "before_report");
+    CHECK(load.at("samples").at(0).at("s_ago") == 0.01);
+}
+
+TEST_CASE("A manual report samples only complete frames after the capture", "[core][nx2_report]") {
+    const auto phase = Activity::CurrentPhase();
+    SCOPE_EXIT {
+        Activity::BeginSession("GPU report test finished");
+        Activity::SetPhase(phase);
+    };
+    const s64 press = Activity::NowNs() - Second;
+    std::atomic<bool> stop{};
+    size_t requests = 0;
+    const auto load = Core::Nx2Debug::SampleGpuLoadAfterReport(press, stop, [&] {
+        const s64 start = Activity::NowNs();
+        Activity::NoteGpuSample({press, start, 100'000'000});
+        Activity::NoteGpuSample({start, start + 10'000'000, 3'000'000});
+        ++requests;
+    });
+    REQUIRE(load.at("window") == "after_report");
+    REQUIRE(load.at("samples").size() == 5);
+    CHECK(requests == 5);
+    CHECK(load.at("busy_ms") == 3.0);
+    CHECK(load.at("percent") == 30.0);
+    CHECK(load.at("samples").at(0).at("s_after").get<double>() >= 1.0);
+    CHECK_FALSE(load.at("samples").at(0).contains("s_ago"));
+}
+
+TEST_CASE("A cancelled report requests no GPU work", "[core][nx2_report]") {
+    const std::atomic<bool> stop{true};
+    const auto load = Core::Nx2Debug::SampleGpuLoadAfterReport(
+        Activity::NowNs(), stop, [] { FAIL("Unexpected GPU sample"); });
+    CHECK(load == "not available");
+}
+
 TEST_CASE("A report has each frame's wait for the display", "[core][nx2_report]") {
     using Activity::DisplayWait;
     using Core::Nx2Debug::DisplayWaitReport;

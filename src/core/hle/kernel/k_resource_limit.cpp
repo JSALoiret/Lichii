@@ -158,6 +158,9 @@ void KResourceLimit::Release(KernelCore& kernel, LimitableResource which, s64 va
 
 KResourceLimit* CreateResourceLimitForProcess(Core::System& system, s64 physical_memory_size) {
     auto* resource_limit = KResourceLimit::Create(system.Kernel());
+    if (resource_limit == nullptr) {
+        return nullptr;
+    }
     resource_limit->Initialize();
 
     // Initialize default resource limit values.

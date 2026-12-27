@@ -193,7 +193,7 @@ While Lichii's threads were read: 5120 entries into the game's code, 0 KiB read,
              "images": 640, "passes": 118, "draws": 2961, "dispatches": 214, "pipelines": 163,
              "programs": 151, "truncated": false },
   "frame_times": { "seconds": 10, "frames": 299, "fps": 29.9, "p99_ms": 41.2, "stutters": 3,
-                   "gpu_load_percent": 97.4 },
+                   "gpu_load_percent": 97.4, "gpu_load_window": "before_report" },
   "size_limit": 19922944,
   "bytes": 18813012,
   "parts": [ { "path": "logs/eden_log.txt", "bytes": 1203311, "note": "..." } ],
@@ -219,18 +219,24 @@ While Lichii's threads were read: 5120 entries into the game's code, 0 KiB read,
 
 ## Graphics load and display wait
 
-In `frame_times.json`, over the same seconds as the frame times:
+In `frame_times.json`:
 
 ```json
-"gpu_load": { "percent": 97.4, "busy_ms": 32.6, "frame_ms": 33.4,
+"gpu_load": { "window": "before_report", "percent": 97.4, "busy_ms": 32.6, "frame_ms": 33.4,
               "samples": [ { "s_ago": 9.412, "percent": 98.1, "busy_ms": 32.9, "frame_ms": 33.5 } ] },
 "display_wait": { "free_frame_ms": [ 0.0, 4.1, null ], "acquire_ms": [ 0.1, 12.3, null ],
                   "present_ms": [ 0.2, 0.2, null ],
                   "mean": { "free_frame_ms": 1.37, "acquire_ms": 4.13, "present_ms": 0.13 } }
 ```
 
-- **`gpu_load`**: while the performance overlay is open, Lichii times the host GPU's work for one
-  frame at each of the overlay's updates. `percent` is that work's share of the frame's time,
+- **`gpu_load`**: `window` says when Lichii timed the host GPU. `before_report` uses samples
+  from the last 10 seconds, usually from the performance overlay. Each `s_ago` counts back
+  from the report request. If none are available for a running Vulkan game, Ctrl+F12 or the
+  menu action asks for five samples after the frame capture, waiting at most one second.
+  In that case `window` is `after_report` and each `s_after` counts forward from the request.
+  The game may have moved on. Compare `busy_ms` with the sampled `frame_ms`, not the earlier
+  FPS or display waits. The debug server doesn't request extra samples.
+  `percent` is the GPU work's share of the frame's time,
   averaged over the samples. It leaves out the final copy to the window and other programs. Near 100
   the card is the limit; well below it, look at the display wait and the threads.
 - **`display_wait`**: one entry for each entry of `intervals_ms`, with the waits that ended in that
@@ -239,10 +245,9 @@ In `frame_times.json`, over the same seconds as the frame times:
   frame to be shown when the display paces the game. `present_ms` is the driver's present call. With
   a present thread, the last two hold the game back only through the first, so don't add them up.
   `null` means no such wait ended in that interval. `mean` is per game frame.
-- `"not available"` stands in place of a number or a list that Lichii couldn't measure: the
-  performance overlay was closed (`gpu_load` only), the driver has no GPU timestamps, the renderer
-  isn't Vulkan, or no frame was shown in those seconds. It is never 0 for that. `gpu_load_percent`
-  in `bundle.json` does the same.
+- `"not available"` means Lichii couldn't measure a value, for example when the driver has no
+  GPU timestamps, the renderer isn't Vulkan or no frame was shown. It is never 0 for that.
+  `bundle.json` includes `gpu_load_percent` and, when measured, `gpu_load_window`.
 
 ## mod_files.json
 

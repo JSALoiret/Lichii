@@ -97,6 +97,18 @@ class BundleIndexTest(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", os.path.join(HERE, "bundle_index.py"), *map(str, args)],
                               capture_output=True, text=True)
 
+    def test_labels_graphics_load_measured_after_the_report_request(self):
+        files = bundle_files()
+        manifest = json.loads(files["bundle.json"])
+        manifest["frame_times"]["gpu_load_window"] = "after_report"
+        files["bundle.json"] = json.dumps(manifest)
+        bundle = self.dir / "later.zip"
+        write_zip(bundle, files)
+        result = self.run_cli(bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = (self.dir / "later" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("graphics load after report request", page)
+
     def test_builds_both_pages_and_escapes_untrusted_text(self):
         bundle = self.dir / "lichii-bug-build-177-0400486024DEC000-20261113-201500.zip"
         write_zip(bundle, bundle_files())

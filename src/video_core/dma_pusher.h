@@ -272,7 +272,7 @@ private:
     private:
         DmaPusher* previous;
     };
-    std::vector<std::string> DescribeBadCommands(std::string_view what);
+    void LogBadCommands(std::string_view what, size_t batch_offset = 0);
 
     static bool IsMemoryWriter(const Engines::EngineInterface& engine, Engines::EngineTypes type,
                                u32 method);
@@ -307,6 +307,8 @@ public:
     /// channel's last waits and the lists before it. Does nothing on other threads, nor in stable
     /// builds (VideoCore::g_reports_bad_commands).
     static void ReportBadCommands(std::string_view what);
+    void NoteSemaphoreAddress(const Engines::Puller::MethodCall& call);
+    void ReportUnmappedAcquire(GPUVAddr address, u32 expected, u32 word, u32 methods_pending);
     /// A new session may report again.
     static void ResetBadCommandsReport();
     void NoteAcquire(const Engines::Puller::PendingAcquire& acquire);
@@ -462,6 +464,12 @@ public:
     };
     std::array<RecentParse, 8> recent_parses{};
     size_t parse_count{};
+    struct AddressWriter {
+        GPUVAddr list;
+        size_t word;
+        std::string_view source;
+    };
+    AddressWriter semaphore_high{}, semaphore_low{};
     struct RecentAcquire {
         GPUVAddr address;
         u32 value;

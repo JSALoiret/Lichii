@@ -35,7 +35,13 @@ public:
     template <typename T>
     void Read(T& val) {
         static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable.");
-        ASSERT(read_index + sizeof(T) <= read_buffer.size());
+        // The parcel is guest-supplied and may end early; soft asserts only
+        // log by default, so fail with a zeroed value instead of reading past
+        // the buffer.
+        ASSERT_OR_EXECUTE(read_index + sizeof(T) <= read_buffer.size(), {
+            val = T{};
+            return;
+        });
 
         std::memcpy(&val, read_buffer.data() + read_index, sizeof(T));
         read_index += sizeof(T);
@@ -52,7 +58,10 @@ public:
     template <typename T>
     void ReadFlattened(T& val) {
         const auto flattened_size = Read<s64>();
-        ASSERT(sizeof(T) == flattened_size);
+        ASSERT_OR_EXECUTE(sizeof(T) == flattened_size, {
+            val = T{};
+            return;
+        });
         Read(val);
     }
 
@@ -66,7 +75,7 @@ public:
     template <typename T>
     T ReadUnaligned() {
         static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable.");
-        ASSERT(read_index + sizeof(T) <= read_buffer.size());
+        ASSERT_OR_EXECUTE(read_index + sizeof(T) <= read_buffer.size(), { return T{}; });
 
         T val;
         std::memcpy(&val, read_buffer.data() + read_index, sizeof(T));
@@ -93,6 +102,15 @@ public:
         [[maybe_unused]] const u32 unknown = Read<u32>();
         const u32 length = Read<u32>();
 
+        // The length is guest-controlled: a token can never extend past the
+        // parcel. Rejecting also keeps reserve() from taking a huge size.
+        const std::size_t remaining =
+            read_index <= read_buffer.size() ? read_buffer.size() - read_index : 0;
+        ASSERT_OR_EXECUTE(static_cast<u64>(length) + 1 <= remaining / sizeof(u16), {
+            read_index = read_buffer.size();
+            return {};
+        });
+
         std::u16string token;
         token.reserve(length + 1);
 
@@ -106,11 +124,21 @@ public:
     }
 
     void DeserializeHeader() {
-        ASSERT(read_buffer.size() > sizeof(ParcelHeader));
+        // The header is guest-supplied; soft asserts only log by default, so
+        // reject short buffers and out-of-range offsets here instead of
+        // reading past the parcel.
+        ASSERT_OR_EXECUTE(read_buffer.size() >= sizeof(ParcelHeader), {
+            read_index = read_buffer.size();
+            return;
+        });
 
         ParcelHeader header{};
         std::memcpy(&header, read_buffer.data(), sizeof(ParcelHeader));
 
+        ASSERT_OR_EXECUTE(header.data_offset <= read_buffer.size(), {
+            read_index = read_buffer.size();
+            return;
+        });
         read_index = header.data_offset;
     }
 

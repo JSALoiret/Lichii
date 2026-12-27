@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <span>
 #include <string>
@@ -44,6 +45,9 @@ struct Liveness {
 /// How busy the host GPU was since begin_ns, in percent of each sampled frame's time, or
 /// "not available" without samples (a driver without timestamps, or no frames).
 [[nodiscard]] nlohmann::json GpuLoadReport(s64 begin_ns, s64 now_ns);
+
+[[nodiscard]] nlohmann::json SampleGpuLoadAfterReport(s64 report_ns, const std::atomic<bool>& stop,
+                                                       const std::function<void()>& request_sample);
 
 /// How long each game frame waited on its way to the display: the waits that ended between two
 /// presents of the game, which are sorted. null for a frame without such a wait, and

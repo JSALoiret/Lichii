@@ -7236,25 +7236,35 @@ namespace {
 
 } // namespace
 
-bool TextureCacheRuntime::CopyImageToBufferForCompute(Image& image, VkBuffer dst_buffer,
-                                                      VkDeviceSize dst_offset,
-                                                      VkDeviceSize dst_size) {
-    if (dst_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
-        !image.IsInitialized() || image.host_level_offset != 0 || image.info.num_samples > 1 ||
+bool TextureCacheRuntime::CanCopyComputeStorage(const Image& image) const {
+    if (image.host_level_offset != 0 || image.info.num_samples > 1 ||
         VideoCore::Surface::GetFormatType(image.info.format) !=
             VideoCore::Surface::SurfaceType::ColorTexture) {
         return false;
     }
-    const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image.info.format);
-    const u32 block_height = VideoCore::Surface::DefaultBlockHeight(image.info.format);
     const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
-    if (block_width != 1 || block_height != 1 || bpp == 0) {
+    if (VideoCore::Surface::DefaultBlockWidth(image.info.format) != 1 ||
+        VideoCore::Surface::DefaultBlockHeight(image.info.format) != 1 || bpp == 0) {
         return false;
     }
     if (image.info.type == ImageType::Linear) {
-        if (image.info.pitch % bpp != 0) {
-            return false;
-        }
+        return image.info.pitch % bpp == 0;
+    }
+    return image.info.type == ImageType::e2D && image.info.size.depth == 1 && bl2d_unswizzle_pass &&
+           bl2d_swizzle_pass &&
+           ComputeRawStorageFormat(device, view_formats[static_cast<size_t>(image.info.format)],
+                                   bpp) != VK_FORMAT_UNDEFINED;
+}
+
+bool TextureCacheRuntime::CopyImageToBufferForCompute(Image& image, VkBuffer dst_buffer,
+                                                      VkDeviceSize dst_offset,
+                                                      VkDeviceSize dst_size) {
+    if (dst_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
+        !image.IsInitialized() || !CanCopyComputeStorage(image)) {
+        return false;
+    }
+    const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
+    if (image.info.type == ImageType::Linear) {
         const VkBufferImageCopy region{
             .bufferOffset = dst_offset,
             .bufferRowLength = image.info.pitch / bpp,
@@ -7350,15 +7360,8 @@ bool TextureCacheRuntime::CopyImageToBufferForCompute(Image& image, VkBuffer dst
         });
         return true;
     }
-    if (image.info.type != ImageType::e2D || image.info.size.depth != 1 || !bl2d_unswizzle_pass ||
-        !bl2d_swizzle_pass) {
-        return false;
-    }
     const VkFormat raw_storage_format = ComputeRawStorageFormat(
         device, view_formats[static_cast<size_t>(image.info.format)], bpp);
-    if (raw_storage_format == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
     bl2d_swizzle_pass->SwizzleToBuffer(image, dst_buffer, dst_offset, dst_size, raw_storage_format);
     return true;
 }
@@ -7367,21 +7370,11 @@ bool TextureCacheRuntime::CopyBufferToImageFromCompute(Image& image, VkBuffer sr
                                                        VkDeviceSize src_offset,
                                                        VkDeviceSize src_size) {
     if (src_buffer == VK_NULL_HANDLE || image.Handle() == VK_NULL_HANDLE ||
-        image.host_level_offset != 0 || image.info.num_samples > 1 ||
-        VideoCore::Surface::GetFormatType(image.info.format) !=
-            VideoCore::Surface::SurfaceType::ColorTexture) {
+        !CanCopyComputeStorage(image)) {
         return false;
     }
-    const u32 block_width = VideoCore::Surface::DefaultBlockWidth(image.info.format);
-    const u32 block_height = VideoCore::Surface::DefaultBlockHeight(image.info.format);
     const u32 bpp = VideoCore::Surface::BytesPerBlock(image.info.format);
-    if (block_width != 1 || block_height != 1 || bpp == 0) {
-        return false;
-    }
     if (image.info.type == ImageType::Linear) {
-        if (image.info.pitch % bpp != 0) {
-            return false;
-        }
         const VkBufferImageCopy region{
             .bufferOffset = src_offset,
             .bufferRowLength = image.info.pitch / bpp,
@@ -7472,15 +7465,8 @@ bool TextureCacheRuntime::CopyBufferToImageFromCompute(Image& image, VkBuffer sr
         });
         return true;
     }
-    if (image.info.type != ImageType::e2D || image.info.size.depth != 1 || !bl2d_unswizzle_pass ||
-        !bl2d_swizzle_pass) {
-        return false;
-    }
     const VkFormat raw_storage_format = ComputeRawStorageFormat(
         device, view_formats[static_cast<size_t>(image.info.format)], bpp);
-    if (raw_storage_format == VK_FORMAT_UNDEFINED) {
-        return false;
-    }
     bl2d_unswizzle_pass->UnswizzleFromBuffer(image, src_buffer, src_offset, src_size,
                                              raw_storage_format);
     return true;

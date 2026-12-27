@@ -534,11 +534,12 @@ static bool LoadRendererSettings(const std::filesystem::path& path) {
 ///   eden-cli --gpu-trace-sample <trace>: writes the synthetic trace.
 ///   eden-cli --gpu-trace-sample-draws <trace>: writes the synthetic trace of 3D draws.
 ///   eden-cli --gpu-trace-sample-uploads <trace>: the draws with buffer uploads between them.
+///   eden-cli --gpu-trace-sample-readback <trace>: draws with a texture read back in their middle.
 static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
     namespace GpuTrace = VideoCommon::GpuTrace;
     const std::string_view command{argv[1]};
     if (command == "--gpu-trace-sample" || command == "--gpu-trace-sample-draws" ||
-        command == "--gpu-trace-sample-uploads") {
+        command == "--gpu-trace-sample-uploads" || command == "--gpu-trace-sample-readback") {
         if (argc < 3) {
             fmt::print(stderr, "usage: {} <trace>\n", command);
             return false;
@@ -546,6 +547,9 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
         const auto path = Common::FS::ToU8String(argv[2]);
         if (command == "--gpu-trace-sample") {
             return GpuTrace::WriteSampleTrace(path);
+        }
+        if (command == "--gpu-trace-sample-readback") {
+            return GpuTrace::WriteReadbackSampleTrace(path);
         }
         return command == "--gpu-trace-sample-draws" ? GpuTrace::WriteDrawSampleTrace(path)
                                                      : GpuTrace::WriteUploadSampleTrace(path);
@@ -659,7 +663,8 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     if (argc > 1 && (std::string_view{argv[1]} == "--replay" ||
                      std::string_view{argv[1]} == "--gpu-trace-sample" ||
                      std::string_view{argv[1]} == "--gpu-trace-sample-draws" ||
-                     std::string_view{argv[1]} == "--gpu-trace-sample-uploads")) {
+                     std::string_view{argv[1]} == "--gpu-trace-sample-uploads" ||
+                     std::string_view{argv[1]} == "--gpu-trace-sample-readback")) {
         return ReplayGpuTrace(state->system, argc, argv) ? SDL_APP_SUCCESS : SDL_APP_FAILURE;
     }
 

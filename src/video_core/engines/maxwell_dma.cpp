@@ -380,13 +380,21 @@ void MaxwellDMA::Launch() {
         if (regs.launch_dma.remap_enable != 0 && is_const_a_dst) {
             const u32 component_size = regs.remap_const.component_size_minus_one + 1;
             ASSERT(component_size == 1 || component_size == 2 || component_size == 4);
-            if (component_size == 4) {
-                accelerate.BufferClear(regs.offset_out, regs.line_length_in, regs.remap_const.remap_consta_value);
-            }
+            const bool tells_buffers =
+                component_size == 4 &&
+                !accelerate.BufferClear(regs.offset_out, regs.line_length_in,
+                                        regs.remap_const.remap_consta_value);
             read_buffer.resize_destructive(regs.line_length_in * sizeof(u32));
             std::ranges::fill(std::span<u32>(reinterpret_cast<u32*>(read_buffer.data()), regs.line_length_in),
                               ExpandConstA(regs.remap_const.remap_consta_value, component_size));
             memory_manager.WriteBlockUnsafe(regs.offset_out, reinterpret_cast<u8*>(read_buffer.data()), static_cast<size_t>(regs.line_length_in) * component_size);
+            if (tells_buffers) {
+                // The host couldn't fill them, which is rare: they take the words from guest
+                // memory. The same bytes go there twice, so that the usual path stays one write.
+                memory_manager.WriteBlock(regs.offset_out, read_buffer.data(),
+                                          regs.line_length_in * sizeof(u32),
+                                          VideoCommon::CacheType::BufferCache);
+            }
         } else {
             memory_manager.FlushCaching();
             const auto convert_linear_2_blocklinear_addr = [](u64 address) {

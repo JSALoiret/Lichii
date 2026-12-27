@@ -80,8 +80,8 @@ enum class GameFileKind : u8 {
 /// Kind of the RomFS file at `path` ('/' separated, file extensions in any case).
 [[nodiscard]] GameFileKind ClassifyGameFile(std::string_view path);
 
-/// Walks one archive file (zstd, DCX, SARC, BND4, BFSHA, BNSH, effect bundles, CGSB, SHN, BAHS)
-/// and calls `on_record` for every shader program found. Errors inside a SARC or BND4 member
+/// Walks one archive file (zstd, DCX, SARC, BND4, BFSHA, BNSH, effect bundles, CGSB, SHN, BAHS,
+/// NDSR) and calls `on_record` for every shader program found. Errors inside a SARC or BND4 member
 /// go to `on_member_error` and the walk goes on; other errors throw ArchiveError (programs
 /// already reported stay valid, like the Python generator).
 void WalkArchive(std::span<const u8> data, const std::string& name,

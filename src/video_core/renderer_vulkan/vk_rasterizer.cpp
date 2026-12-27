@@ -2468,6 +2468,7 @@ void RasterizerVulkan::PlayUnlentDraw(UnlentDraw& draw) {
     Tegra::Engines::Maxwell3D* const query_engine = query_cache.SwapMaxwell3D(&view);
     auto* const flags = state_tracker.SwapFlags(&view.dirty.flags);
     SCOPE_EXIT {
+        buffer_cache_runtime.Arena().MapCollected(draw.half.stamp);
         if (draw.half.inline_ring_end != 0) {
             buffer_cache_runtime.ReleaseRenderInline(draw.half.inline_ring_end);
         }
@@ -3440,9 +3441,15 @@ void RasterizerVulkan::ZeroBuffersUnderClear() {
     // As a DMA clear (MaxwellDMA::Launch): the buffers over the range, then guest memory, so a
     // buffer made or synced there later reads the zeros too.
     if (const auto zero = std::exchange(pending_zero_clear, std::nullopt)) {
-        accelerate_dma.BufferClear(zero->first, zero->second / sizeof(u32), 0);
+        const bool filled =
+            accelerate_dma.BufferClear(zero->first, zero->second / sizeof(u32), 0);
         zero_clear_bytes.resize(zero->second);
-        gpu_memory->WriteBlockUnsafe(zero->first, zero_clear_bytes.data(), zero->second);
+        if (filled) {
+            gpu_memory->WriteBlockUnsafe(zero->first, zero_clear_bytes.data(), zero->second);
+        } else {
+            gpu_memory->WriteBlock(zero->first, zero_clear_bytes.data(), zero->second,
+                                   VideoCommon::CacheType::BufferCache);
+        }
     }
 }
 
@@ -3678,7 +3685,8 @@ void RasterizerVulkan::ClearFramebuffer(Maxwell& regs, u32 layer_count,
             Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
             const VideoCommon::ImageInfo info(rt, regs.anti_alias_samples_mode);
             const u64 size = VideoCommon::CalculateGuestSizeInBytes(info);
-            // DMAClear and WriteBlockUnsafe translate the range as one span of device memory.
+            // Only targets in one span of device memory. That is just cautious: the fill and the
+            // guest write take split ones too.
             if (VideoCommon::GuestBytesArePixels(info) &&
                 gpu_memory->IsContinuousRange(rt.Address(), size)) {
                 pending_zero_clear.emplace(rt.Address(), size);
@@ -3743,6 +3751,8 @@ struct RasterizerVulkan::UnlentDispatch {
     std::optional<u32> publish_collision_index;
     boost::container::small_vector<VideoCommon::Nx2UnlentListCopy<VkBuffer>, 4> list_copies;
     ComputeStorageWrites written_storage_buffers;
+    /// BufferCache::TakeStrayWrites
+    boost::container::small_vector<std::pair<DAddr, size_t>, 1> stray_writes;
     std::optional<VideoCommon::Nx2UnlentReadDownload<VkBuffer, StagingBufferRef>> early_download;
     u64 position{};
     bool guest_synced{true};
@@ -3777,6 +3787,9 @@ bool RasterizerVulkan::PrepareComputeStorageWrites(const ComputeStorageWrites& w
             recorded = true;
         }
     }
+    // An image that takes a depth alias's contents does it in a render pass, and no copy to the
+    // buffer may follow to end it.
+    scheduler.RequestOutsideRenderPassOperationContext();
     return recorded;
 }
 
@@ -3930,6 +3943,9 @@ bool RasterizerVulkan::TryUnlendDispatch() {
                     pipeline->ConfigureBack(*kepler_compute, *gpu_memory, buffer_cache,
                                             dispatch.half, UnlendCapture());
                     CollectComputeStorageWrites(dispatch.written_storage_buffers);
+                    buffer_cache.TakeStrayWrites([&dispatch](DAddr device_addr, size_t size) {
+                        dispatch.stray_writes.emplace_back(device_addr, size);
+                    });
                     if (indirect_address) {
                         const auto [buffer, offset] =
                             VideoCommon::ObtainIndirectBuffer(buffer_cache, *indirect_address);
@@ -3992,13 +4008,16 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
     Profile::Scope profile_scope{Profile::Zone::Compute};
     FlushWork(true);
     buffer_cache_runtime.Arena().PlayWriteWait(dispatch.half.commands.TakeWriteWait());
+    std::scoped_lock lock{texture_cache.mutex};
+    for (const auto& [device_addr, size] : dispatch.stray_writes) {
+        texture_cache.ForgetBufferContents(device_addr, size);
+    }
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
         scheduler.Record([](vk::CommandBuffer) { DispatchOrder::NoteWork(); });
         return;
     }
-    std::scoped_lock lock{texture_cache.mutex};
     texture_cache_runtime.EndDepthFeedback();
     ComputePipeline* const pipeline = dispatch.pipeline;
     const bool direct = !dispatch.indirect && !dispatch.list_slot;
@@ -4190,6 +4209,9 @@ void RasterizerVulkan::DispatchCompute() {
     }
     ComputeStorageWrites written_storage_buffers;
     CollectComputeStorageWrites(written_storage_buffers);
+    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
+        texture_cache.ForgetBufferContents(device_addr, size);
+    });
     SCOPE_EXIT {
         if (!frame_dump.Capturing()) {
             return;
@@ -5477,7 +5499,7 @@ template <typename Size>
 bool RasterizerVulkan::BackTakesInvalidation(std::span<const std::pair<DAddr, Size>> ranges,
                                              VideoCommon::GpuSplit::InvalSite site,
                                              VideoCommon::CacheType rest, bool gpu_written,
-                                             bool already_stamped) {
+                                             bool already_stamped, bool skips_buffers) {
     using Site = VideoCommon::GpuSplit::InvalSite;
     using VideoCommon::CacheType;
     auto& split = VideoCommon::GpuSplit::Get();
@@ -5634,11 +5656,14 @@ bool RasterizerVulkan::BackTakesInvalidation(std::span<const std::pair<DAddr, Si
             }
         }
         PostRenderOp(VideoCommon::GpuSplit::PostedOp::Invalidation,
-                     [this, rest, posted = std::move(posted)] {
+                     [this, rest, skips_buffers, posted = std::move(posted)] {
                          if (True(rest & CacheType::TextureCache)) {
                              std::scoped_lock lock{texture_cache.mutex};
                              for (const auto& [addr, size] : posted) {
                                  texture_cache.WriteMemory(addr, size);
+                                 if (skips_buffers) {
+                                     texture_cache.ForgetBufferContents(addr, size);
+                                 }
                              }
                          }
                          if (True(rest & CacheType::QueryCache)) {
@@ -5653,15 +5678,17 @@ bool RasterizerVulkan::BackTakesInvalidation(std::span<const std::pair<DAddr, Si
 }
 
 void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>> sequences) {
+    const bool skips_buffers = Settings::SkipCpuInnerInvalidation();
     const bool buffer_half_only =
         VideoCommon::GpuSplit::InvalidatesOnBack() &&
         BackTakesInvalidation(sequences, VideoCommon::GpuSplit::InvalSite::Draw,
                               VideoCommon::CacheType::TextureCache |
-                                  VideoCommon::CacheType::QueryCache);
+                                  VideoCommon::CacheType::QueryCache,
+                              false, false, skips_buffers);
     if (!buffer_half_only) {
         RENDER_LEND(InnerInvalidation(sequences))
     }
-    InvalidateCachedWrites(sequences, false, buffer_half_only, true);
+    InvalidateCachedWrites(sequences, false, buffer_half_only, skips_buffers);
 }
 
 void RasterizerVulkan::InvalidateInlineData(
@@ -5679,21 +5706,22 @@ void RasterizerVulkan::InvalidateInlineData(
 
 void RasterizerVulkan::InvalidateConstantBufferData(
     std::span<const std::pair<DAddr, std::size_t>> sequences) {
+    const bool skips_buffers = Settings::SkipCpuInnerInvalidation();
     const bool buffer_half_only =
         VideoCommon::GpuSplit::InvalidatesOnBack() &&
         BackTakesInvalidation(sequences, VideoCommon::GpuSplit::InvalSite::Draw,
                               VideoCommon::CacheType::TextureCache |
                                   VideoCommon::CacheType::QueryCache,
-                              false, true);
+                              false, true, skips_buffers);
     if (!buffer_half_only) {
         RENDER_LEND(InvalidateConstantBufferData(sequences))
     }
-    InvalidateCachedWrites(sequences, true, buffer_half_only, true);
+    InvalidateCachedWrites(sequences, true, buffer_half_only, skips_buffers);
 }
 
 void RasterizerVulkan::InvalidateCachedWrites(
     std::span<const std::pair<DAddr, std::size_t>> sequences, bool constant_buffer_data,
-    bool buffer_half_only, bool allow_skip) {
+    bool buffer_half_only, bool skips_buffers) {
     // The GPU's own cached writes (constant buffer data, every draw): most land where no image,
     // query or shader was ever registered, which page_filter tells without the caches' locks.
     const auto any = [&](const VideoCommon::PageFilter& filter) {
@@ -5717,10 +5745,12 @@ void RasterizerVulkan::InvalidateCachedWrites(
         std::scoped_lock lock{texture_cache.mutex};
         for (const auto& [addr, size] : sequences) {
             texture_cache.WriteMemory(addr, size);
+            if (skips_buffers) {
+                texture_cache.ForgetBufferContents(addr, size);
+            }
         }
     }
-    if (allow_skip && Settings::values.skip_cpu_inner_invalidation.GetValue() &&
-        !Settings::values.keep_cpu_inner_invalidation) {
+    if (skips_buffers) {
         return;
     }
     // Constant buffer data only streamed uniform buffers read needs no buffer cache work: those
@@ -5909,10 +5939,7 @@ void RasterizerVulkan::InvalidateGPUCache() {
 
 void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
     RENDER_LEND(UnmapMemory(addr, size))
-    {
-        std::scoped_lock lock{texture_cache.mutex};
-        texture_cache.UnmapMemory(addr, size);
-    }
+    texture_cache.UnmapMemory(gpu, addr, size);
     {
         std::scoped_lock lock{buffer_cache.mutex};
         buffer_cache.WriteMemory(addr, size, false);
@@ -7635,16 +7662,30 @@ AccelerateDMA::AccelerateDMA(BufferCache& buffer_cache_, TextureCache& texture_c
                              Scheduler& scheduler_)
     : buffer_cache{buffer_cache_}, texture_cache{texture_cache_}, scheduler{scheduler_} {}
 
+void AccelerateDMA::ApplyStrayWrites() {
+    buffer_cache.TakeStrayWrites([this](DAddr device_addr, size_t size) {
+        texture_cache.ForgetBufferContents(device_addr, size);
+    });
+}
+
 bool AccelerateDMA::BufferClear(GPUVAddr src_address, u64 amount, u32 value) {
     RENDER_LEND_RESULT(BufferClear(src_address, amount, value))
-    std::scoped_lock lock{buffer_cache.mutex};
-    buffer_cache.Nx2CollectListCopies(true);
-    const bool cleared = buffer_cache.DMAClear(src_address, amount, value);
-    if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick())) {
-        scheduler.Flush();
+    // The host fills whole words only, and a buffer's size is a 32-bit count of bytes
+    const bool fills = src_address % sizeof(u32) == 0 &&
+                       amount <= (std::numeric_limits<u32>::max)() / sizeof(u32);
+    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    if (fills) {
+        buffer_cache.Nx2CollectListCopies(true);
+        buffer_cache.DMAClear(src_address, amount, value);
+        if (buffer_cache.Nx2CopyListPages(scheduler.CurrentTick())) {
+            scheduler.Flush();
+        }
+        buffer_cache.Nx2CollectListCopies(false);
     }
-    buffer_cache.Nx2CollectListCopies(false);
-    return cleared;
+    ApplyStrayWrites();
+    // The buffers have the words now, or take them from the caller's guest write.
+    texture_cache.NoteBufferReplaced(src_address, amount * sizeof(u32));
+    return fills;
 }
 
 bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {
@@ -7661,6 +7702,7 @@ bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 
     // (pitch linear data textures such as Kirby Air Riders' vertex lighting) would keep their old
     // contents, and stale pages would skip the upload of images made there later.
     if (copied) {
+        ApplyStrayWrites();
         texture_cache.WriteDmaCopy(src_address, dest_address, amount, gpu_written);
     }
     return copied;

@@ -277,6 +277,9 @@ public:
                                      std::span<const VideoCommon::SwizzleParameters>,
                                      std::span<const u32> layers);
 
+    /// Whether the two copies below take `image`: ask before scaling it down for them.
+    [[nodiscard]] bool CanCopyComputeStorage(const Image& image) const;
+
     /// Copies an existing GPU-modified texture image into a compute storage buffer before a
     /// dispatch so untouched pixels are preserved when the dispatch performs partial or sparse
     /// writes.

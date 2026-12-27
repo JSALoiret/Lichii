@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <iterator>
 #include <list>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +23,7 @@
 #include "core/core.h"
 #include "core/debugger/nx2_report_parts.h"
 #include "core/debugger/nx2_report_text.h"
+#include "core/debugger/nx2_session_use.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hardware_properties.h"
@@ -229,14 +232,15 @@ json FrameHistory(std::span<const s64> present_ns, s64 now_ns) {
             {"slow_frames", std::move(slow)}};
 }
 
-json GpuLoadReport(s64 begin_ns, s64 now_ns) {
+static json GpuLoad(s64 begin_ns, s64 end_ns, s64 report_ns) {
+    const bool after = begin_ns >= report_ns;
     json samples = json::array();
     double percent = 0;
     double busy_ms = 0;
     double frame_ms = 0;
     for (const Activity::GpuSample& sample : Activity::GpuSamplesSince(begin_ns)) {
         const s64 frame_ns = sample.end_ns - sample.begin_ns;
-        if (frame_ns <= 0 || sample.end_ns > now_ns) {
+        if (frame_ns <= 0 || sample.end_ns > end_ns || (after && sample.begin_ns < begin_ns)) {
             continue;
         }
         const double load = (std::min)(100.0, static_cast<double>(sample.busy_ns) * 100.0 /
@@ -244,7 +248,8 @@ json GpuLoadReport(s64 begin_ns, s64 now_ns) {
         percent += load;
         busy_ms += static_cast<double>(sample.busy_ns) / 1e6;
         frame_ms += static_cast<double>(frame_ns) / 1e6;
-        samples.push_back({{"s_ago", Ago(now_ns, sample.end_ns)},
+        samples.push_back({{after ? "s_after" : "s_ago",
+                            after ? Ago(sample.end_ns, report_ns) : Ago(report_ns, sample.end_ns)},
                            {"percent", Rounded(load, 10)},
                            {"busy_ms", Rounded(static_cast<double>(sample.busy_ns) / 1e6, 100)},
                            {"frame_ms", Rounded(static_cast<double>(frame_ns) / 1e6, 100)}});
@@ -253,10 +258,39 @@ json GpuLoadReport(s64 begin_ns, s64 now_ns) {
         return NotAvailable;
     }
     const auto count = static_cast<double>(samples.size());
-    return {{"percent", Rounded(percent / count, 10)},
+    return {{"window", after ? "after_report" : "before_report"},
+            {"percent", Rounded(percent / count, 10)},
             {"busy_ms", Rounded(busy_ms / count, 100)},
             {"frame_ms", Rounded(frame_ms / count, 100)},
             {"samples", std::move(samples)}};
+}
+
+json GpuLoadReport(s64 begin_ns, s64 now_ns) {
+    return GpuLoad(begin_ns, now_ns, now_ns);
+}
+
+json SampleGpuLoadAfterReport(s64 report_ns, const std::atomic<bool>& stop,
+                              const std::function<void()>& request_sample) {
+    using namespace std::chrono_literals;
+    const s64 begin_ns = Activity::NowNs();
+    s64 next_request = begin_ns;
+    size_t count = 0;
+    json load = NotAvailable;
+    while (!stop.load(std::memory_order_relaxed) && !SessionUse::Ending()) {
+        const s64 now_ns = Activity::NowNs();
+        load = GpuLoad(begin_ns, now_ns, report_ns);
+        const size_t samples = load.is_object() ? load["samples"].size() : 0;
+        if (samples >= 5 || now_ns - begin_ns >= Second) {
+            break;
+        }
+        if (samples > count || now_ns >= next_request) {
+            request_sample();
+            next_request = now_ns + Second / 2;
+            count = samples;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    return load;
 }
 
 json DisplayWaitReport(std::span<const s64> presents_ns) {

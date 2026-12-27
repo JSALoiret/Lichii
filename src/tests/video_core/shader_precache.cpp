@@ -339,6 +339,72 @@ TEST_CASE("ShaderPrecache: bare programs are found by their control and stage he
     REQUIRE(found == 0);
 }
 
+TEST_CASE("ShaderPrecache: an NDSR pack gives the programs its entries point at", "[video_core]") {
+    // Donkey Kong Bananza's upscaler packs start their entries at 0x10, others at 0x14
+    for (const u32 table : {0x10U, 0x14U}) {
+        CAPTURE(table);
+        const auto compute = BareProgram(true, 0x44);
+        const auto vertex = BareProgram(false, 0x33);
+        constexpr u32 control_size = 0x80;
+        constexpr u32 compute_at = 0x80;
+        constexpr u32 vertex_at = 0x200;
+        std::vector<u8> pack(0x340, 0x11);
+        std::memcpy(pack.data(), "NDSR", 4);
+        std::memcpy(pack.data() + compute_at, compute.data(), compute.size());
+        std::memcpy(pack.data() + vertex_at, vertex.data(), vertex.size());
+        const auto entry = [&](u32 offset, u32 where, u32 size, u32 type) {
+            Put<u32>(pack, table + offset, where);
+            Put<u32>(pack, table + offset + 4, size << 4 | type);
+        };
+        entry(0, compute_at, control_size, 6);
+        entry(8, compute_at + control_size, 0x90, 6);
+        // Constant data takes one entry, so the next program is off the 16-byte grid
+        entry(16, 0x320, 0x20, 0xb);
+        entry(24, vertex_at, control_size, 0);
+        entry(32, vertex_at + control_size, 0x90, 0);
+        std::memset(pack.data() + table + 40, 0, 16);
+
+        const auto walk = [](const std::vector<u8>& data) {
+            Found found;
+            ShaderWarm::WalkArchive(data, "agl_ndsr.pck", nullptr, found.Counter(),
+                                    [](const std::string& error) { FAIL(error); });
+            return found;
+        };
+        std::vector<std::vector<u8>> codes;
+        ShaderWarm::WalkArchive(
+            pack, "agl_ndsr.pck", nullptr,
+            [&](const ShaderWarm::ShaderRecord& record) {
+                REQUIRE(record.control.size() == control_size);
+                codes.emplace_back(record.code.begin(), record.code.end());
+            },
+            [](const std::string& error) { FAIL(error); });
+        REQUIRE(codes.size() == 2);
+        CHECK(codes[0] == std::vector<u8>(compute.begin() + control_size, compute.end()));
+        CHECK(codes[1] == std::vector<u8>(vertex.begin() + control_size, vertex.end()));
+        const Found found = walk(pack);
+        CHECK(found.compute == 1);
+        CHECK(found.vertex == 1);
+
+        auto damaged = pack;
+        Put<u32>(damaged, table + 4, 0x10000 << 4); // a control section past the end
+        CHECK_THROWS_AS(walk(damaged), ShaderWarm::ArchiveError);
+        damaged = pack;
+        Put<u32>(damaged, table + 8, 0xfffffff0); // code past the end
+        CHECK_THROWS_AS(walk(damaged), ShaderWarm::ArchiveError);
+        damaged = pack;
+        Put<u32>(damaged, compute_at + 0x44, 0); // no code
+        CHECK_THROWS_AS(walk(damaged), ShaderWarm::ArchiveError);
+        damaged = pack;
+        std::memset(damaged.data() + table + 40, 0x11, 16); // entries that never end
+        CHECK_THROWS_AS(walk(damaged), ShaderWarm::ArchiveError);
+        damaged.resize(table + 20); // cut inside the entries
+        CHECK_THROWS_AS(walk(damaged), ShaderWarm::ArchiveError);
+        damaged = pack;
+        std::memset(damaged.data() + table, 0, 16); // no programs
+        CHECK_THROWS_AS(walk(damaged), ShaderWarm::ArchiveError);
+    }
+}
+
 TEST_CASE("ShaderPrecache: asset packs are told by their magic or size", "[video_core]") {
     const std::array<u8, 4> pdat{'P', 'D', 'A', 'T'};
     const std::array<u8, 4> other{'P', 'A', 'R', 'C'};

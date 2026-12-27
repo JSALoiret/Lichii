@@ -1,10 +1,15 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -29,6 +34,32 @@ namespace Vulkan {
 [[nodiscard]] void* AdmittedImageMarker() noexcept;
 void NoteAdmittedImage(VmaAllocator allocator, VmaAllocation allocation) noexcept;
 void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
+
+    enum class AllocationKind : u8 {
+        Other,
+        StorageImage,
+        PoolBuffer,
+        Shadow,
+        Mirror,
+        Arena,
+        Staging,
+        Count,
+    };
+
+    [[nodiscard]] const char* AllocationKindName(AllocationKind kind);
+
+    struct AllocationSpills {
+        static constexpr size_t KINDS = static_cast<size_t>(AllocationKind::Count);
+        std::array<std::atomic<u64>, KINDS> count{};
+        std::array<std::atomic<u64>, KINDS> bytes{};
+        std::atomic<u64> over_budget_count{};
+        std::atomic<u64> over_budget_bytes{};
+        std::atomic<u64> host_fallback_count{};
+        std::atomic<u64> host_fallback_bytes{};
+    };
+
+    bool CountSpill(AllocationSpills& spills, AllocationKind kind, bool wanted_device_local,
+                    VkMemoryPropertyFlags flags, u64 size);
 
 /// Hints and requirements for the backing memory type of a commit
     enum class MemoryUsage {
@@ -108,6 +139,12 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
          */
         explicit MemoryAllocator(const Device &device_);
 
+        MemoryAllocator(const Device& device_, VmaAllocator allocator_);
+        void TrackSpills(AllocationSpills* spills_, bool device_strict_) noexcept {
+            spills = spills_;
+            device_strict = device_strict_;
+        }
+
         ~MemoryAllocator();
 
         MemoryAllocator &operator=(const MemoryAllocator &) = delete;
@@ -117,6 +154,8 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// `dedicated`: own device memory, returned to the driver on destruction (short-lived
         /// images would otherwise leave holes in the shared blocks).
         vk::Image CreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
+        vk::Image CreateImage(const VkImageCreateInfo& ci, bool dedicated,
+                              AllocationKind kind) const;
 
         /// Returns a backed image, or a null image when memory is unavailable.
         vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
@@ -159,6 +198,8 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         }
 
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
+        vk::Buffer CreateBuffer(const VkBufferCreateInfo& ci, MemoryUsage usage,
+                                AllocationKind kind) const;
 
         /// CreateBuffer, but a null buffer instead of an exception when there is no memory for it.
         vk::Buffer TryCreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
@@ -201,12 +242,13 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// CreateImage's fallbacks; the image is left null when the result is an error.
         /// may_fail: the caller handles out-of-memory errors and only accepts backed images.
         VkResult AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
-                               vk::Image &image) const;
+                               vk::Image &image, AllocationKind kind = AllocationKind::Count) const;
 
         /// CreateBuffer's fallbacks; the buffer is left null when the result is an error.
         /// min_alignment over 1 aligns the allocation and skips the separate buffer pool.
         VkResult AllocateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
-                                VkDeviceSize min_alignment, vk::Buffer &buffer) const;
+                                VkDeviceSize min_alignment, vk::Buffer &buffer,
+                                AllocationKind kind = AllocationKind::Count) const;
 
         /// Device-local buffers in their own VMA pool; false when it doesn't apply or failed.
         bool CreateBufferInSeparatePool(const VkBufferCreateInfo& ci,
@@ -219,6 +261,8 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// Adds its size to the bytes TakeSpilledBytes hands to the texture cache.
         void NoteHostPlacement(VmaAllocation allocation, VkDeviceSize size, bool is_image) const;
 
+        AllocationSpills* spills{};
+        bool device_strict{};
         const Device &device;                              ///< Device handle.
         VmaAllocator allocator;                           ///< VMA allocator.
         const VkPhysicalDeviceMemoryProperties properties; ///< Physical device memory properties.

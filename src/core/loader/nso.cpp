@@ -20,17 +20,18 @@
 #include "common/npln_patch_catalog.h"
 #include "common/npln_patch_manifest.h"
 #include "common/lz4_compression.h"
+#include "common/random.h"
 #include "common/zbic_compression.h"
 #include "common/settings.h"
 #include "common/swap.h"
 #include "core/core.h"
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/program_metadata.h"
 #include "core/hle/kernel/code_set.h"
 #include "core/hle/kernel/k_memory_manager.h"
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
-#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
@@ -646,7 +647,20 @@ AppLoader_NSO::LoadResult AppLoader_NSO::Load(Kernel::KProcess& process, Core::S
 
     modules.clear();
 
-    // Load module
+    const auto code_size = LoadModule(process, system, *file, 0, true, false);
+    if (!code_size || *code_size == 0) {
+        return {ResultStatus::ErrorLoadingNSO, {}};
+    }
+
+    const auto metadata = FileSys::ProgramMetadata::GetDefault();
+    const auto seed = Settings::values.rng_seed_enabled.GetValue()
+                          ? Settings::values.rng_seed.GetValue()
+                          : Common::Random::Random64(0);
+    const auto aslr_offset = (seed << 12) & 0xfff000;
+    if (process.LoadFromMetadata(system.Kernel(), metadata, *code_size, 0, aslr_offset).IsError()) {
+        return {ResultStatus::ErrorUnableToParseKernelMetadata, {}};
+    }
+
     const VAddr base_address = GetInteger(process.GetEntryPoint());
     if (!LoadModule(process, system, *file, base_address, true, true)) {
         return {ResultStatus::ErrorLoadingNSO, {}};
@@ -656,8 +670,8 @@ AppLoader_NSO::LoadResult AppLoader_NSO::Load(Kernel::KProcess& process, Core::S
     LOG_DEBUG(Loader, "loaded module {} @ {:#x}", file->GetName(), base_address);
 
     is_loaded = true;
-    return {ResultStatus::Success, LoadParameters{Kernel::KThread::DefaultThreadPriority,
-                                                  Core::Memory::DEFAULT_STACK_SIZE}};
+    return {ResultStatus::Success,
+            LoadParameters{metadata.GetMainThreadPriority(), metadata.GetMainThreadStackSize()}};
 }
 
 ResultStatus AppLoader_NSO::ReadNSOModules(Modules& out_modules) {

@@ -91,7 +91,8 @@ textures and shaders: keep it private to the maintainers.
 - frame/shaders/: shaders.jsonl lists each pipeline the frame used, with its key, SPIR-V and
   native programs (named as EDEN_NX2_SHADER_DUMP names them).
 - frame_times.json: guest present intervals over the last seconds, how long each frame waited for
-  the display, and how busy the graphics card was.
+  the display, and how busy the graphics card was. gpu_load.window says whether the GPU samples
+  are from before the report request or after the frame capture.
 - logs/: eden_log.txt and eden_log.txt.old. A trimmed one keeps the first warnings and errors of
   each kind from the part that was cut.
 
@@ -509,6 +510,11 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     for (;;) {
         if (const auto finished = VideoCore::Nx2Debug::WaitCapture(id, 250ms)) {
             frame_error = finished->error;
+            if (options.trigger == "ui" && report["state"] == "running" &&
+                !frame_times["gpu_load"].is_object()) {
+                frame_times["gpu_load"] = SampleGpuLoadAfterReport(
+                    now_ns, stop, [&] { system.GPU().Renderer().RequestGpuBusySample(); });
+            }
             return;
         }
         const auto waited = std::chrono::steady_clock::now() - requested;
@@ -740,6 +746,9 @@ BugBundle::Result BugBundle::Write(std::string_view description, std::optional<u
                              {"p99_ms", frame_times.value("p99_ms", 0.0)},
                              {"stutters", frame_times.value("stutters", 0)},
                              {"gpu_load_percent", load.is_object() ? load["percent"] : load}};
+    if (load.is_object()) {
+        report["frame_times"]["gpu_load_window"] = load["window"];
+    }
     report["size_limit"] = limit;
     report["incomplete"] = incomplete;
     report["dropped"] = std::move(dropped);

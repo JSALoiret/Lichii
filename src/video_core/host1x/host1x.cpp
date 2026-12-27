@@ -21,36 +21,36 @@ Host1x::Host1x(Core::System& system_)
 Host1x::~Host1x() = default;
 
 void Host1x::StartDevice(s32 fd, ChannelType type, u32 syncpt) {
-    if (!ValidFd(fd)) {
-        // nvdrv's fds only grow, so a session that opens enough channels gets one past the
-        // devices: that channel has no device, and its lists are dropped.
-        LOG_ERROR(HW_GPU, "No host1x device for fd {} past the {} devices", fd, devices.size());
-        return;
-    }
+    auto device = std::make_unique<Device>();
     switch (type) {
     case ChannelType::NvDec:
 #ifdef LICHII_LEGACY
         std::call_once(nvdec_first_init, []() {std::this_thread::sleep_for(std::chrono::milliseconds{500});}); // HACK: For Astroneer
 #endif
-        devices[fd].emplace<Tegra::Host1x::Nvdec>(*this, fd, syncpt);
+        device->emplace<Tegra::Host1x::Nvdec>(*this, fd, syncpt);
         break;
     case ChannelType::VIC:
 #ifdef LICHII_LEGACY
         std::call_once(vic_first_init, []() {std::this_thread::sleep_for(std::chrono::milliseconds{500});}); // HACK: For Astroneer
 #endif
-        devices[fd].emplace<Tegra::Host1x::Vic>(*this, fd, syncpt);
+        device->emplace<Tegra::Host1x::Vic>(*this, fd, syncpt);
         break;
     default:
         LOG_ERROR(HW_GPU, "Unimplemented host1x device {}", u32(type));
-        break;
+        return;
     }
+    std::scoped_lock l{devices_mutex};
+    devices.insert_or_assign(fd, std::move(device));
 }
 
 void Host1x::StopDevice(s32 fd, ChannelType type) {
-    if (!ValidFd(fd)) {
-        return;
+    // Destroyed on return, after the lock: that waits for the device's thread.
+    std::unique_ptr<Device> device;
+    std::scoped_lock l{devices_mutex};
+    if (auto const it = devices.find(fd); it != devices.end()) {
+        device = std::move(it->second);
+        devices.erase(it);
     }
-    devices[fd].emplace<std::monostate>();
 }
 
 } // namespace Tegra::Host1x

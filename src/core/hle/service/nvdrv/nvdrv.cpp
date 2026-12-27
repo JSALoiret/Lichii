@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: 2021 Skyline Team and Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <mutex>
 #include <utility>
 
 #include <fmt/ranges.h>
@@ -192,12 +193,18 @@ NvResult Module::VerifyFD(DeviceFD fd) const {
         return NvResult::InvalidState;
     }
 
-    if (open_files.find(fd) == open_files.end()) {
+    if (!FindDevice(fd)) {
         LOG_ERROR(Service_NVDRV, "Could not find DeviceFD={}!", fd);
         return NvResult::NotImplemented;
     }
 
     return NvResult::Success;
+}
+
+std::shared_ptr<Devices::nvdevice> Module::FindDevice(DeviceFD fd) const {
+    std::scoped_lock lock{open_files_mutex};
+    const auto it = open_files.find(fd);
+    return it != open_files.end() ? it->second : nullptr;
 }
 
 DeviceFD Module::Open(const std::string& device_name, NvCore::SessionId session_id) {
@@ -206,8 +213,10 @@ DeviceFD Module::Open(const std::string& device_name, NvCore::SessionId session_
         // Newer nvgpu nodes used by Switch 2 drivers (e.g. /dev/nvhost-tsg-gpu): serve them with
         // a logged stub instead of failing the open.
         LOG_WARNING(Service_NVDRV, "Opening unknown device {} as a Switch 2 stub", device_name);
+        std::unique_lock lock{open_files_mutex};
         const DeviceFD fd = next_fd++;
         auto device = nx2_stub_builder(fd, device_name);
+        lock.unlock();
         device->OnOpen(session_id, fd);
         return fd;
     }
@@ -216,9 +225,11 @@ DeviceFD Module::Open(const std::string& device_name, NvCore::SessionId session_
         return INVALID_NVDRV_FD;
     }
 
+    std::unique_lock lock{open_files_mutex};
     const DeviceFD fd = next_fd++;
     auto& builder = it->second;
     auto device = builder(fd)->second;
+    lock.unlock();
 
     device->OnOpen(session_id, fd);
 
@@ -232,14 +243,14 @@ NvResult Module::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
         return NvResult::InvalidState;
     }
 
-    const auto itr = open_files.find(fd);
+    const auto device = FindDevice(fd);
 
-    if (itr == open_files.end()) {
+    if (!device) {
         LOG_ERROR(Service_NVDRV, "Could not find DeviceFD={}!", fd);
         return NvResult::NotImplemented;
     }
 
-    return itr->second->Ioctl1(fd, command, input, output);
+    return device->Ioctl1(fd, command, input, output);
 }
 
 NvResult Module::Ioctl2(DeviceFD fd, Ioctl command, std::span<const u8> input,
@@ -249,14 +260,14 @@ NvResult Module::Ioctl2(DeviceFD fd, Ioctl command, std::span<const u8> input,
         return NvResult::InvalidState;
     }
 
-    const auto itr = open_files.find(fd);
+    const auto device = FindDevice(fd);
 
-    if (itr == open_files.end()) {
+    if (!device) {
         LOG_ERROR(Service_NVDRV, "Could not find DeviceFD={}!", fd);
         return NvResult::NotImplemented;
     }
 
-    return itr->second->Ioctl2(fd, command, input, inline_input, output);
+    return device->Ioctl2(fd, command, input, inline_input, output);
 }
 
 NvResult Module::Ioctl3(DeviceFD fd, Ioctl command, std::span<const u8> input, std::span<u8> output,
@@ -266,14 +277,14 @@ NvResult Module::Ioctl3(DeviceFD fd, Ioctl command, std::span<const u8> input, s
         return NvResult::InvalidState;
     }
 
-    const auto itr = open_files.find(fd);
+    const auto device = FindDevice(fd);
 
-    if (itr == open_files.end()) {
+    if (!device) {
         LOG_ERROR(Service_NVDRV, "Could not find DeviceFD={}!", fd);
         return NvResult::NotImplemented;
     }
 
-    return itr->second->Ioctl3(fd, command, input, output, inline_output);
+    return device->Ioctl3(fd, command, input, output, inline_output);
 }
 
 NvResult Module::Close(DeviceFD fd) {
@@ -282,16 +293,20 @@ NvResult Module::Close(DeviceFD fd) {
         return NvResult::InvalidState;
     }
 
-    const auto itr = open_files.find(fd);
-
-    if (itr == open_files.end()) {
+    std::shared_ptr<Devices::nvdevice> device;
+    {
+        std::scoped_lock lock{open_files_mutex};
+        if (const auto it = open_files.find(fd); it != open_files.end()) {
+            device = std::move(it->second);
+            open_files.erase(it);
+        }
+    }
+    if (!device) {
         LOG_ERROR(Service_NVDRV, "Could not find DeviceFD={}!", fd);
         return NvResult::NotImplemented;
     }
 
-    itr->second->OnClose(fd);
-
-    open_files.erase(itr);
+    device->OnClose(fd);
 
     return NvResult::Success;
 }
@@ -302,14 +317,14 @@ NvResult Module::QueryEvent(DeviceFD fd, u32 event_id, Kernel::KEvent*& event) {
         return NvResult::InvalidState;
     }
 
-    const auto itr = open_files.find(fd);
+    const auto device = FindDevice(fd);
 
-    if (itr == open_files.end()) {
+    if (!device) {
         LOG_ERROR(Service_NVDRV, "Could not find DeviceFD={}!", fd);
         return NvResult::NotImplemented;
     }
 
-    event = itr->second->QueryEvent(event_id);
+    event = device->QueryEvent(event_id);
     if (!event) {
         return NvResult::BadParameter;
     }

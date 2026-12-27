@@ -26,6 +26,7 @@ using Bytes = std::span<const u8>;
 
 constexpr u64 MaxAllocation = 512ULL * 1024 * 1024;
 constexpr std::array<u8, 8> ControlMagic{0x34, 0x12, 0x76, 0x98, 0xc9, 0x00, 0x00, 0x00};
+constexpr size_t BareControlBytes = 0x48;
 
 /// The `size` bytes of `data` at `offset`. Throws ArchiveError when they run past the end.
 Bytes Extent(Bytes data, u64 offset, u64 size) {
@@ -768,6 +769,81 @@ std::vector<Record> ParseBahs(Bytes data) {
     return records;
 }
 
+/// Compute, task and mesh by the control section's stage byte (+0x56), graphics stages by the
+/// program header at the code's start.
+std::optional<ProgramStage> BareStage(Bytes control, Bytes code) {
+    if (control.size() > 0x56) {
+        switch (control[0x56]) {
+        case 5:
+            return ProgramStage::Compute;
+        case 6:
+            return ProgramStage::Task;
+        case 7:
+            return ProgramStage::Mesh;
+        default:
+            break;
+        }
+    }
+    const u32 type = HeaderType(code);
+    if (type < 1 || type > 5) {
+        return std::nullopt;
+    }
+    return GraphicsStages[type - 1];
+}
+
+/// Every program of agl's NDSR pack (Donkey Kong Bananza's upscaler, agl_ndsr.pck). From +0x10, or
+/// +0x14 in packs with a longer header, 8-byte entries up to 16 zero bytes: an offset and a length
+/// (<< 4 | type). A program takes two of them, its control section and its code; the others hold
+/// constant data. The layout comes from nxnative's ndsr_shaders (dm/gfx/tools/shader_split.py).
+std::vector<Record> ParseNdsr(Bytes data) {
+    const auto is_control = [&](u64 offset) {
+        return offset <= data.size() && data.size() - offset >= BareControlBytes &&
+               IsControlMagic(data.subspan(static_cast<size_t>(offset)));
+    };
+    const auto is_program = [&](u64 entry) {
+        return entry + 16 <= data.size() && is_control(Le<u32>(data, entry));
+    };
+    const auto first_program = [&](u64 start) {
+        u64 entry = start;
+        while (entry < start + 0x100 && !is_program(entry)) {
+            entry += 8;
+        }
+        return entry;
+    };
+    u64 entry = first_program(0x14) < first_program(0x10) ? 0x14 : 0x10;
+    std::vector<Record> records;
+    while (true) {
+        const auto words = Extent(data, entry, 16);
+        if (std::ranges::all_of(words, [](u8 byte) { return byte == 0; })) {
+            break;
+        }
+        if (!is_program(entry)) {
+            entry += 8;
+            continue;
+        }
+        const u64 control_offset = Le<u32>(data, entry);
+        const u64 control_size = Le<u32>(data, entry + 4) >> 4;
+        const u64 code_offset = Le<u32>(data, entry + 8);
+        const auto control =
+            Extent(data, control_offset, std::max<u64>(control_size, BareControlBytes));
+        const u64 code_size = Le<u32>(control, 0x44);
+        if (code_size < 4) {
+            throw ArchiveError("invalid NDSR code extent");
+        }
+        const auto code = Extent(data, code_offset, code_size);
+        const auto stage = BareStage(control, code);
+        if (!stage) {
+            throw ArchiveError("NDSR program has no known stage");
+        }
+        records.push_back({*stage, code, control});
+        entry += 16;
+    }
+    if (records.empty()) {
+        throw ArchiveError("NDSR pack holds no programs");
+    }
+    return records;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Walker
 
@@ -837,6 +913,8 @@ struct Walker {
             Emit(ParseShn(data, metadata, code));
         } else if (Is(data, 0, "BAHS")) {
             Emit(ParseBahs(data));
+        } else if (Is(data, 0, "NDSR")) {
+            Emit(ParseNdsr(data));
         } else {
             const auto lower = Lower(name);
             for (const std::string_view skip :
@@ -939,31 +1017,8 @@ void WalkArchive(std::span<const u8> data, const std::string& name,
 namespace {
 
 constexpr std::array<u8, 4> ZstdMagic{0x28, 0xb5, 0x2f, 0xfd};
-constexpr size_t BareControlBytes = 0x48;
 /// A frame's header and checksum past the compressed size of its content
 constexpr u64 MaxFrameOverhead = 22;
-
-/// Compute, task and mesh by the control section's stage byte (+0x56), graphics stages by the
-/// program header at the code's start.
-std::optional<ProgramStage> BareStage(Bytes control, Bytes code) {
-    if (control.size() > 0x56) {
-        switch (control[0x56]) {
-        case 5:
-            return ProgramStage::Compute;
-        case 6:
-            return ProgramStage::Task;
-        case 7:
-            return ProgramStage::Mesh;
-        default:
-            break;
-        }
-    }
-    const u32 type = HeaderType(code);
-    if (type < 1 || type > 5) {
-        return std::nullopt;
-    }
-    return GraphicsStages[type - 1];
-}
 
 /// Inflates a whole frame; one that doesn't declare its size is streamed up to MaxAllocation.
 std::vector<u8> InflateFrame(Bytes frame, const ZstdDictionaries* dictionaries) {

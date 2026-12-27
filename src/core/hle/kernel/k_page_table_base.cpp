@@ -3285,6 +3285,13 @@ Result KPageTableBase::WriteDebugMemory(KProcessAddress dst_address, KProcessAdd
         R_UNLESS(can_debug, ResultInvalidCurrentMemory);
     }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    m_memory->PrepareHostWrite(GetInteger(dst_address), size);
+    SCOPE_EXIT {
+        m_memory->NotifyHostWrite(GetInteger(dst_address), size);
+    };
+#endif
+
     // Get the impl.
     auto& impl = this->GetImpl();
     auto& src_memory = GetCurrentMemory(m_system.Kernel());
@@ -3964,6 +3971,13 @@ Result KPageTableBase::CopyMemoryFromUserToLinear(
             dst_addr, size, dst_state_mask, dst_state, dst_test_perm, dst_test_perm,
             dst_attr_mask | KMemoryAttribute::Uncached, dst_attr));
 
+#ifdef LICHII_ENABLE_VTX_HLE
+        m_memory->PrepareHostWrite(GetInteger(dst_addr), size);
+        SCOPE_EXIT {
+            m_memory->NotifyHostWrite(GetInteger(dst_addr), size);
+        };
+#endif
+
         auto& impl = this->GetImpl();
 
         // Begin traversal.
@@ -4059,6 +4073,13 @@ Result KPageTableBase::CopyMemoryFromKernelToLinear(KProcessAddress dst_addr, si
             dst_addr, size, dst_state_mask, dst_state, dst_test_perm, dst_test_perm,
             dst_attr_mask | KMemoryAttribute::Uncached, dst_attr));
 
+#ifdef LICHII_ENABLE_VTX_HLE
+        m_memory->PrepareHostWrite(GetInteger(dst_addr), size);
+        SCOPE_EXIT {
+            m_memory->NotifyHostWrite(GetInteger(dst_addr), size);
+        };
+#endif
+
         auto& impl = this->GetImpl();
 
         // Begin traversal.
@@ -4144,6 +4165,13 @@ Result KPageTableBase::CopyMemoryFromHeapToHeap(
         R_TRY(dst_page_table.CheckMemoryStateContiguous(
             dst_addr, size, dst_state_mask, dst_state, dst_test_perm, dst_test_perm,
             dst_attr_mask | KMemoryAttribute::Uncached, dst_attr));
+
+#ifdef LICHII_ENABLE_VTX_HLE
+        dst_page_table.m_memory->PrepareHostWrite(GetInteger(dst_addr), size);
+        SCOPE_EXIT {
+            dst_page_table.m_memory->NotifyHostWrite(GetInteger(dst_addr), size);
+        };
+#endif
 
         // Get implementations.
         auto& src_impl = src_page_table.GetImpl();
@@ -4276,6 +4304,13 @@ Result KPageTableBase::CopyMemoryFromHeapToHeapWithoutCheckDestination(
         R_TRY(src_page_table.CheckMemoryStateContiguous(
             src_addr, size, src_state_mask, src_state, src_test_perm, src_test_perm,
             src_attr_mask | KMemoryAttribute::Uncached, src_attr));
+
+#ifdef LICHII_ENABLE_VTX_HLE
+        dst_page_table.m_memory->PrepareHostWrite(GetInteger(dst_addr), size);
+        SCOPE_EXIT {
+            dst_page_table.m_memory->NotifyHostWrite(GetInteger(dst_addr), size);
+        };
+#endif
 
         // Destination state is intentionally unchecked.
 

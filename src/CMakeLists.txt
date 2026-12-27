@@ -297,6 +297,12 @@ else()
     endif()
 endif()
 
+set(LICHII_ENABLE_VTX_HLE OFF)
+if (ARCHITECTURE_x86_64 AND (WIN32 OR LINUX) AND NOT ANDROID)
+    set(LICHII_ENABLE_VTX_HLE ON)
+    add_compile_definitions(LICHII_ENABLE_VTX_HLE=1)
+endif()
+
 add_subdirectory(common)
 add_subdirectory(network)
 

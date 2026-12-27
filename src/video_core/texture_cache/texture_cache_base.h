@@ -595,9 +595,19 @@ public:
     void WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t size,
                       std::span<const std::pair<DAddr, size_t>> gpu_written_dest);
 
-    /// Copies any existing GPU-modified cached images covered by a compute shader's storage-buffer
-    /// write range into the GPU buffer before the dispatch, preserving untouched pixels on partial
-    /// or sparse writes. Returns true if any GPU work was recorded.
+    /// After a DMA fill or copy of [gpu_addr, +size), which the buffer cache's buffer has or will
+    /// take from guest memory: a dispatch needs nothing from the images it covers.
+    void NoteBufferReplaced(GPUVAddr gpu_addr, size_t size);
+
+    /// After [device_addr, +size) in the buffers may have lost what the images there hold: the
+    /// next dispatch over one takes it from the image again.
+    void ForgetBufferContents(DAddr device_addr, size_t size);
+
+    /// Copies the cached images covered by a compute shader's storage-buffer write range that the
+    /// GPU wrote since the buffer last had their contents into the GPU buffer before the dispatch,
+    /// preserving untouched pixels on partial or sparse writes. Returns true if a copy to the
+    /// buffer was recorded. Copies between aliased images don't count: the callers only reset the
+    /// state they track, and those copies either bind nothing or reset it themselves.
     bool PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_offset, DAddr device_addr,
                                     GPUVAddr gpu_addr, u32 write_size, bool exact_size);
 
@@ -612,7 +622,7 @@ public:
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr cpu_addr, u64 size);
 
     /// Remove images in a region
-    void UnmapMemory(DAddr cpu_addr, size_t size);
+    void UnmapMemory(Tegra::GPU& gpu, DAddr cpu_addr, size_t size);
 
     /// Remove images in a region
     void UnmapGPUMemory(Tegra::GPU& gpu, size_t as_id, GPUVAddr gpu_addr, size_t size);
@@ -771,6 +781,11 @@ private:
 
     /// Refresh the contents (pixel data) of an image
     [[nodiscard]] bool IsDownloadable(const ImageBase& image) const noexcept;
+    /// False, leaving the images alone, when only the scheduler's owner may remove them
+    [[nodiscard]] bool TryUnmapMemory(DAddr cpu_addr, size_t size, bool owns_scheduler);
+    /// Runs func on the thread that owns the scheduler and waits for it
+    template <typename Func>
+    void RunOnSchedulerOwner(Tegra::GPU& gpu, Func func);
     [[nodiscard]] bool TryUnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size,
                                          bool can_download);
     void LandPendingDownloads(WritebackRanges::TickedRanges& landed);

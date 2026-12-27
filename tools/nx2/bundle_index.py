@@ -163,7 +163,10 @@ def summary_rows(manifest, frame_times):
                                 f"{esc(times.get('seconds'))} s · longest {longest if isinstance(longest, str) else number(longest)} ms"))
     load = times.get("gpu_load_percent")
     if load is not None:
-        rows.append(("graphics load", esc(load) if isinstance(load, str) else f"{number(load)} %"))
+        label = "graphics load"
+        if times.get("gpu_load_window") == "after_report":
+            label += " after report request"
+        rows.append((label, esc(load) if isinstance(load, str) else f"{number(load)} %"))
     wait = frame_times.get("display_wait") if isinstance(frame_times, dict) else None
     if wait is not None:
         mean = wait.get("mean") if isinstance(wait, dict) else None

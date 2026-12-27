@@ -742,12 +742,16 @@ void Puller::ProcessSemaphoreRelease(DmaPusher& dma_pusher) {
                 VideoCommon::GpuSplit::Landing::Fenced);
 }
 
-void Puller::ProcessSemaphoreAcquire(DmaPusher& dma_pusher) {
+void Puller::ProcessSemaphoreAcquire(DmaPusher& dma_pusher, u32 methods_pending) {
     DrainBack();
     // The CPU may rewrite what the next draws read once it sees the release this waits for.
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Fence);
     u32 word = dma_pusher.memory_manager.Read<u32>(regs.semaphore_address.SemaphoreAddress());
     const auto value = regs.semaphore_acquire;
+    if (word != value) {
+        dma_pusher.ReportUnmappedAcquire(regs.semaphore_address.SemaphoreAddress(), value, word,
+                                         methods_pending);
+    }
     while (word != value) {
         regs.acquire_active = true;
         regs.acquire_value = value;
@@ -820,9 +824,13 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         ProcessBindMethod(dma_pusher, method_call);
         break;
     }
-    case BufferMethods::Nop:
     case BufferMethods::SemaphoreAddressHigh:
     case BufferMethods::SemaphoreAddressLow:
+        if (!g_nx2_ampere.load(std::memory_order_relaxed)) {
+            dma_pusher.NoteSemaphoreAddress(method_call);
+        }
+        break;
+    case BufferMethods::Nop:
     case BufferMethods::SemaphoreSequencePayload:
     case BufferMethods::SyncpointPayload:
     case BufferMethods::WrcacheFlush:
@@ -877,7 +885,7 @@ void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_ca
         NoteDispatchSync();
         // On Ampere host classes 0x17..0x1A are SEM_ADDR_LO/HI and SEM_PAYLOAD_LO/HI.
         if (!g_nx2_ampere) {
-            ProcessSemaphoreAcquire(dma_pusher);
+            ProcessSemaphoreAcquire(dma_pusher, method_call.method_count);
         }
         break;
     }

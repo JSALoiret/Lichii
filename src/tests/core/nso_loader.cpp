@@ -20,6 +20,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/service/os/process.h"
 #include "core/file_sys/program_metadata.h"
 #include "core/loader/nso.h"
 #include "core/memory.h"
@@ -166,6 +167,53 @@ private:
 };
 
 } // Anonymous namespace
+
+TEST_CASE("NSO loads as a standalone program into a fresh process", "[core][loader]") {
+    ScopedSystemTestContext environment;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+
+    Service::Process process{system};
+    Loader::ResultStatus result{};
+    SECTION("The process maps the module and its argument block") {
+        const ProgramArguments arguments{"--flag"};
+        const auto file =
+            MakeStoredNso({{{0, 0x10, 0x10}, {0x1000, 0x10, 0x10}, {0x2000, 0x10, 0x10}}});
+        REQUIRE(file->Rename("test.nso"));
+        auto loader = Loader::GetLoader(system, file);
+        REQUIRE(loader != nullptr);
+        REQUIRE(loader->GetFileType() == Loader::FileType::NSO);
+        REQUIRE(process.Initialize(*loader, result));
+        REQUIRE(result == Loader::ResultStatus::Success);
+        auto& guest = *process.GetHandle();
+        const VAddr base = GetInteger(guest.GetEntryPoint());
+        REQUIRE(base != 0);
+        CHECK(guest.GetMemory().Read32(base) == 0x5A5A5A5A);
+        CHECK(guest.GetMemory().Read32(base + 0x2000) == 0x5A5A5A5A);
+        CHECK(guest.GetMemory().IsValidVirtualAddressRange(base + 0x2010, 0x9000));
+        Loader::AppLoader::Modules modules;
+        REQUIRE(loader->ReadNSOModules(modules) == Loader::ResultStatus::Success);
+        CHECK(modules == Loader::AppLoader::Modules{{base, "test.nso"}});
+    }
+
+    SECTION("An empty image has no code to map") {
+        const ProgramArguments arguments{""};
+        Loader::AppLoader_NSO empty{MakeStoredNso({})};
+        REQUIRE_FALSE(process.Initialize(empty, result));
+        CHECK(result == Loader::ResultStatus::ErrorLoadingNSO);
+    }
+}
 
 TEST_CASE("NSO with an LZ4 text segment loads", "[core][loader]") {
     // One LZ4 sequence of 8 literals: the token's high nibble is the literal count.

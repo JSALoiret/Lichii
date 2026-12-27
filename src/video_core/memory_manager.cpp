@@ -263,13 +263,14 @@ void MemoryManager::Unmap(GPUVAddr gpu_addr, std::size_t size) {
     if (size == 0) {
         return;
     }
-    GetSubmappedRangeImpl<false>(gpu_addr, size, page_stash);
+    // Not a member: UnmapMemory can wait for the GPU thread, and another unmap may run meanwhile.
+    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> ranges;
+    GetSubmappedRangeImpl<false>(gpu_addr, size, ranges);
     BigPageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Free);
     PageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Free);
-    for (const auto& [map_addr, map_size] : page_stash) {
+    for (const auto& [map_addr, map_size] : ranges) {
         rasterizer->UnmapMemory(map_addr, map_size);
     }
-    page_stash.clear();
     trace_maps.Unmap(gpu_addr, gpu_addr + size);
     VideoCommon::GpuTrace::NoteGmmuUnmap(*this, gpu_addr, size);
 }

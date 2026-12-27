@@ -463,10 +463,10 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
 
     const auto bind_id = channel_state->bind_id;
 
+    if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
+        entries.submitted_at = std::chrono::steady_clock::now();
+    }
     if (g_nx2_driver) {
-        if (VideoCore::g_reports_bad_commands.load(std::memory_order_relaxed)) {
-            entries.submitted_at = std::chrono::steady_clock::now();
-        }
         for ([[maybe_unused]] const auto& entry : entries.command_lists) {
             LOG_TRACE(Service_NVDRV, "nx2 GPFIFO entry raw={:#018x} addr={:#x} size={:#x}", entry.raw,
                      entry.addr.Value(), entry.size.Value());

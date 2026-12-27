@@ -60,6 +60,7 @@ add_executable(tests
     video_core/host_vsync.cpp
     video_core/wait_stall.cpp
     video_core/present_recovery.cpp
+    video_core/present_submitted.cpp
     core/mii_model.cpp
     core/news_msgpack.cpp
     core/mii_ver3_tables.cpp
@@ -92,6 +93,7 @@ add_executable(tests
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
+    core/nvdrv_file_descriptors.cpp
     core/nvdrv_syncpoint_complete.cpp
     core/nvhost_ctrl_escalated_wait.cpp
     core/nvmap_device_share.cpp
@@ -131,6 +133,7 @@ add_executable(tests
     video_core/vulkan_address_map.cpp
     video_core/texture_rect_descriptor.cpp
     video_core/compute_handle_banks.cpp
+    video_core/compute_storage_images.cpp
     video_core/join_whole_copy.cpp
     video_core/padded_square.cpp
     audio_core/command_generator_bounds.cpp
@@ -208,6 +211,7 @@ add_executable(tests
     core/lm_log_reader.cpp
     core/placeholder_cache_write.cpp
     core/vfs_file_flush.cpp
+    core/parcel_bounds.cpp
     core/kip_ini.cpp
     core/sf_path_terminated.cpp
     core/add_on_application_id.cpp
@@ -356,6 +360,7 @@ add_executable(tests
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_push_descriptor_limit.cpp
     video_core/vulkan_queue_families.cpp
+    video_core/vulkan_allocation_spills.cpp
     video_core/vulkan_buffer_oom.cpp
     video_core/vulkan_instance_extensions.cpp
     video_core/vk_opaque_astc_usage.cpp
@@ -400,6 +405,7 @@ add_executable(tests
     video_core/virtual_range_cache.cpp
     video_core/ocarina_upscale.cpp
     video_core/ocarina_camera.cpp
+    video_core/front_sleep.cpp
     video_core/fsr4_support.cpp
     common/bit_field.cpp
     common/bit_util.cpp
@@ -540,6 +546,10 @@ add_executable(tests
     input_common/udp_rumble.cpp
     input_common/joycon2link_direct_senders.cpp
 )
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(tests PRIVATE core/page_tracker.cpp)
+endif()
 
 create_target_directory_groups(tests)
 

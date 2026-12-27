@@ -208,6 +208,7 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
         unregister_scratch;
     GPUVAddr sem_watch{};
     bool query_trace{};
+    bool warned_unmapped_write{};
 };
 
 template <typename Traits>
@@ -857,6 +858,13 @@ bool QueryCacheBase<Traits>::SemiFlushQueryDirty(QueryCacheBase<Traits>::QueryLo
         FinishReads(query_base->guest_address,
                     True(query_base->flags & QueryFlagBits::HasTimestamp) ? 8 : 4);
         auto* ptr = impl->device_memory.template GetPointer<u8>(query_base->guest_address);
+        if (ptr == nullptr) {
+            if (!std::exchange(impl->warned_unmapped_write, true)) {
+                LOG_WARNING(HW_GPU, "Skipping query write to unmapped device address {:#x}",
+                            query_base->guest_address);
+            }
+            return false;
+        }
         if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
             std::memcpy(ptr, &query_base->value, sizeof(query_base->value));
         } else {

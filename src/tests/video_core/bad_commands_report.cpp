@@ -132,6 +132,62 @@ TEST_CASE("Bad commands are reported once with what led to them", "[video_core][
     const std::array wait{header(0x4, 4), 0U, static_cast<u32>(semaphore), 1U, 4U, nop, 0U};
     write(commands, wait);
 
+    SECTION("a Maxwell acquire reports an unmapped word without skipping the wait") {
+        Tegra::g_nx2_ampere.store(false);
+        const bool mapped = GENERATE(false, true);
+        const bool recording = GENERATE(false, true);
+        VideoCore::g_reports_bad_commands.store(recording);
+        struct LateRelease : NullRasterizer {
+            void ReleaseFences(bool) override {
+                REQUIRE(++releases == 1);
+                if (!memory->GpuToCpuAddress(address)) {
+                    memory->Map(address, 0x13000, 0x1000, Tegra::PTEKind::PITCH, false);
+                }
+                memory->Write<u32>(address, 0x1234U);
+            }
+            Tegra::MemoryManager* memory{};
+            GPUVAddr address{};
+            int releases{};
+        } late;
+        late.memory = &memory;
+        late.address = mapped ? semaphore : 0;
+        pusher.BindRasterizer(&late);
+        const bool batched = GENERATE(false, true);
+        const auto batch = [](Tegra::BufferMethods method) {
+            return Tegra::BuildCommandHeader(method, 2, Tegra::SubmissionMode::NonIncreasing)
+                .argument;
+        };
+        std::vector<u32> words(batched ? 6 : 0x1b);
+        words[0] = header(1, batched ? 5 : 0x1a);
+        words[5] = static_cast<u32>(late.address);
+        if (batched) {
+            words.insert(words.end(), {batch(Tegra::BufferMethods::SemaphoreAddressLow), 1U,
+                                       static_cast<u32>(late.address),
+                                       batch(Tegra::BufferMethods::SemaphoreAcquire), 0U, 0x1234U});
+        } else {
+            words[0x1a] = 0x1234U;
+        }
+        write(commands, words);
+        Tegra::CommandList list{1};
+        list.command_lists[0].addr.Assign(commands);
+        list.command_lists[0].size.Assign(static_cast<u32>(words.size()));
+        pusher.Push(std::move(list));
+        run();
+        CHECK(late.releases == 1);
+        CHECK(memory.Read<u32>(late.address) == 0x1234U);
+        if (recording && !mapped) {
+            CHECK(reports("unmapped semaphore acquire at 0x0, expected 0x1234, read 0x0"));
+            CHECK(reports("method 0x1a subchannel 0"));
+            CHECK(reports(batched ? "at word 0xb of list 0x101000+0xc"
+                                  : "at word 0x1a of list 0x101000+0x1b"));
+            CHECK(reports("high from list 0x101000 word 0x4"));
+            CHECK(reports(batched ? "low from list 0x101000 word 0x8"
+                                  : "low from list 0x101000 word 0x5"));
+            CHECK(reports("GPU-written page: unknown"));
+        } else {
+            CHECK(Access::Report().empty());
+        }
+    }
     SECTION("not for commands that make sense") {
         submit(commands, static_cast<u32>(wait.size()));
         run();

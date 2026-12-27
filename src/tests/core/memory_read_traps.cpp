@@ -10,6 +10,9 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/memory/page_tracker.h"
+#endif
 #include "tests/core/system_test_context.h"
 
 #ifdef _WIN32
@@ -50,6 +53,66 @@ bool IsHostReadable(const u8* address) {
 }
 
 } // namespace
+
+#ifdef LICHII_ENABLE_VTX_HLE
+TEST_CASE("PageTracker: fastmem access traps survive a rasterizer cache cycle",
+          "[core][page_tracker]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    system.Initialize();
+    Kernel::KProcess process{system.Kernel()};
+    SCOPE_EXIT { system.Kernel().UnregisterKernelObject(&process); };
+    constexpr u64 base = 0x4000;
+    constexpr u64 page_size = Core::Memory::LICHII_PAGESIZE;
+    SetupProcessMemory(system, process, base, page_size, 0x30000, true);
+    auto& memory = process.GetMemory();
+    auto& table = process.GetPageTable().GetImpl();
+    REQUIRE(table.fastmem_arena != nullptr);
+    const auto* const fastmem = table.fastmem_arena + base;
+    memory.EnablePageTracker();
+    memory.Write32(base, 123);
+    u32 value{};
+    REQUIRE(memory.TryReadNormalPage(base, &value, sizeof(value)));
+    REQUIRE(value == 123);
+    REQUIRE_FALSE(memory.TryReadNormalPage(base + page_size - 1, &value, sizeof(value)));
+
+    auto& tracker = memory.PageTracker();
+    const u64 id = tracker.Register(base, page_size);
+    REQUIRE(id != 0);
+    REQUIRE_FALSE(memory.TryReadNormalPage(base, &value, sizeof(value)));
+    REQUIRE(IsHostReadable(fastmem));
+    tracker.ArmAccessTrap(id, base, page_size);
+    REQUIRE_FALSE(IsHostReadable(fastmem));
+    memory.RasterizerMarkRegionCached(base, page_size, true);
+    memory.RasterizerMarkRegionCached(base, page_size, false);
+    REQUIRE_FALSE(IsHostReadable(fastmem));
+    REQUIRE(memory.Read32(base) == 123);
+    REQUIRE(IsHostReadable(fastmem));
+    REQUIRE_FALSE(memory.WriteExclusive32(base, 100, 321));
+    REQUIRE_FALSE(tracker.AnyDirty(id, base, page_size));
+    memory.Write32(base, 456);
+    REQUIRE(tracker.AnyDirty(id, base, page_size));
+    REQUIRE(memory.TryReadNormalPage(base, &value, sizeof(value)));
+    REQUIRE(value == 456);
+    const auto require_unmapped = [&] {
+        REQUIRE_FALSE(memory.IsValidVirtualAddress(base));
+#ifdef _WIN32
+        // Unmapping returns a reserved placeholder, not a committed PAGE_NOACCESS view.
+        MEMORY_BASIC_INFORMATION info{};
+        REQUIRE(VirtualQuery(fastmem, &info, sizeof(info)) == sizeof(info));
+        REQUIRE(info.State == MEM_RESERVE);
+#else
+        REQUIRE_FALSE(IsHostReadable(fastmem));
+#endif
+    };
+    memory.UnmapRegion(table, base, page_size, false);
+    require_unmapped();
+    tracker.Arm(id, base, page_size);
+    require_unmapped();
+    tracker.Unregister(id);
+    require_unmapped();
+}
+#endif
 
 TEST_CASE("Memory keeps the protection of pages that are cached over and over", "[core]") {
     if (Common::HostPageSize != Core::Memory::LICHII_PAGESIZE) {

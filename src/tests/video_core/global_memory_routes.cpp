@@ -378,7 +378,7 @@ TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shade
     CHECK(emit(Stage::Compute, 0xf98012dc9a4465ffULL, true, true) == all_buffers);
     CHECK(emit(Stage::Compute, 0xe78efceda31f97a8ULL, true, true) == all_buffers);
     CHECK(emit(Stage::Compute, ordinary, false, true) == all_buffers);
-    for (Stage stage : {Stage::Task, Stage::Mesh}) {
+    for (Stage stage : {Stage::TessellationControl, Stage::Geometry}) {
         CHECK(emit(stage, ordinary, true, true) == emit(stage, ordinary, true, false));
     }
     const auto single{emit(Stage::Compute, ordinary, true, true)};
@@ -391,6 +391,55 @@ TEST_CASE("NVIDIA compute uses single-candidate routes except for the #619 shade
     CHECK(searches.front().second.size() == 6);
     Dump(all_buffers, "single_candidate_all_buffers");
     Dump(single, "single_candidate_routed");
+}
+
+TEST_CASE("NVIDIA graphics programs go straight to an access's only possible buffer",
+          "[shader][global_memory_routes]") {
+    const Stage stage{GENERATE(Stage::Task, Stage::Mesh, Stage::VertexB, Stage::Fragment)};
+    CAPTURE(stage);
+    Profile profile{};
+    profile.supported_spirv = 0x00010600;
+    profile.support_int64 = true;
+    profile.support_descriptor_aliasing = true;
+    profile.unified_descriptor_binding = true;
+    profile.min_ssbo_alignment = 16;
+    const auto emit = [&](u64 hash, bool single, bool use_pipeline_policy) {
+        Fixture fixture;
+        fixture.program.stage = stage;
+        fixture.program.info.is_task = stage == Stage::Task;
+        fixture.program.info.is_mesh = stage == Stage::Mesh;
+        if (single) {
+            auto& routes = fixture.program.global_memory_routes;
+            REQUIRE(routes.size() == 1);
+            const u32 first_candidate{routes.front().front()};
+            routes.push_back({first_candidate});
+            fixture.program.global_memory_route.at(fixture.routed) = 1;
+        }
+        Backend::Bindings bindings;
+        if (use_pipeline_policy) {
+            return Vulkan::EmitPipelineShader(profile, {}, fixture.program, bindings, hash);
+        }
+        return Backend::SPIRV::EmitSPIRV(profile, {}, fixture.program, bindings);
+    };
+    constexpr u64 ordinary{0x1234};
+    // Other drivers' profiles are left alone
+    CHECK(emit(ordinary, true, true) == emit(ordinary, true, false));
+
+    profile.select_global_memory_buffer = true;
+    const auto all_buffers{emit(ordinary, true, false)};
+    const auto routed{emit(ordinary, true, true)};
+    // The routed 32-bit load and store get functions of their own, still inlined
+    CHECK(SelectionsPerFunction(routed).size() == SelectionsPerFunction(all_buffers).size() + 2);
+    // Only the search of every buffer is ever called: in the stages that share one, from the same
+    // functions as before
+    CHECK(NotInlinedCallers(routed).size() == NotInlinedCallers(all_buffers).size());
+    if (stage == Stage::Task || stage == Stage::Mesh) {
+        CHECK(NotInlinedCallers(routed).empty());
+    }
+    Dump(routed, fmt::format("single_candidate_stage{}", static_cast<int>(stage)));
+    // Accesses with more than one possible buffer, and the programs of #619, search every buffer
+    CHECK(emit(ordinary, false, true) == emit(ordinary, false, false));
+    CHECK(emit(0xf98012dc9a4465ffULL, true, true) == all_buffers);
 }
 
 TEST_CASE("NVIDIA compute indexes one array of its storage buffers instead of a case per buffer",

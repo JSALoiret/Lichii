@@ -42,6 +42,10 @@ class MemoryManager;
 
 namespace Core::Memory {
 
+#ifdef LICHII_ENABLE_VTX_HLE
+class PageTracker;
+#endif
+
 /// Counts unmapped reads on this host thread since the CPU callbacks last checked (debug aid).
 u32& UnmappedReadFlag();
 
@@ -80,6 +84,7 @@ public:
      * Resets the state of the Memory system.
      */
     void Reset();
+    void Release();
 
     /**
      * Changes the currently active page table to that of the given process instance.
@@ -537,7 +542,19 @@ public:
 
     bool InvalidateSeparateHeap(void* fault_address);
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    void EnablePageTracker();
+    Core::Memory::PageTracker& PageTracker();
+    [[nodiscard]] bool TryReadNormalPage(Common::ProcessAddress addr, void* dst, size_t size) const;
+    bool WriteBlockUntracked(Common::ProcessAddress dest_addr, const void* src_buffer, size_t size);
+    void PrepareHostWrite(Common::ProcessAddress dest_addr, size_t size);
+    void NotifyHostWrite(Common::ProcessAddress dest_addr, size_t size);
+#endif
+
 private:
+#ifdef LICHII_ENABLE_VTX_HLE
+    friend class Core::Memory::PageTracker;
+#endif
     Core::System& system;
 
     struct Impl;

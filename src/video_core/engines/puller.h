@@ -157,7 +157,7 @@ private:
 
     void ProcessBindMethod(DmaPusher& dma_pusher, const MethodCall& method_call);
     void ProcessFenceActionMethod(DmaPusher& dma_pusher);
-    void ProcessSemaphoreAcquire(DmaPusher& dma_pusher);
+    void ProcessSemaphoreAcquire(DmaPusher& dma_pusher, u32 methods_pending);
     void ProcessSemaphoreRelease(DmaPusher& dma_pusher);
     void ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher);
     void ProcessSemaphoreExecute(DmaPusher& dma_pusher, u32 argument);

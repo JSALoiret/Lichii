@@ -5,9 +5,11 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -390,7 +392,12 @@ public:
         return false;
     }
     void InvalidateGPUCache() override {}
-    void UnmapMemory(DAddr, u64) override {}
+    void UnmapMemory(DAddr addr, u64 size) override {
+        unmaps.emplace_back(addr, size);
+        if (on_unmap) {
+            std::exchange(on_unmap, {})();
+        }
+    }
     struct GpuModifyCall {
         size_t as_id;
         GPUVAddr addr;
@@ -425,6 +432,8 @@ public:
     std::vector<Call> invalidations;
     std::vector<Call> dirty_checks;
     std::vector<GpuModifyCall> gpu_modifications;
+    std::vector<std::pair<DAddr, u64>> unmaps;
+    std::function<void()> on_unmap;
 
 private:
     u8 SampleByte(DAddr addr) const {
@@ -439,6 +448,28 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("An unmap keeps its ranges while another one runs", "[memory_manager]") {
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    RecordingRasterizer rasterizer{device_memory};
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, 16};
+    memory.BindRasterizer(&rasterizer);
+    constexpr u64 page = 0x1000;
+    constexpr GPUVAddr split = 0x2000'0000;
+    constexpr GPUVAddr other = 0x3000'0000;
+    memory.Map(split, 0x1000'0000, page, Tegra::PTEKind::PITCH, false);
+    memory.Map(split + page, 0x1100'0000, page, Tegra::PTEKind::PITCH, false);
+    memory.Map(other, 0x1200'0000, page, Tegra::PTEKind::PITCH, false);
+
+    // As the GPU thread does while the caller waits for it in UnmapMemory.
+    rasterizer.on_unmap = [&] { memory.Unmap(other, page); };
+    memory.Unmap(split, 2 * page);
+    CHECK(rasterizer.unmaps == std::vector<std::pair<DAddr, u64>>{
+                                   {0x1000'0000, page}, {0x1200'0000, page}, {0x1100'0000, page}});
+}
 
 TEST_CASE("MemoryManager coalesces contiguous device runs across Flush, Invalidate, Read, Write",
           "[memory_manager]") {

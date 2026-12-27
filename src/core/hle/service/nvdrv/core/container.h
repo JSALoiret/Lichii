@@ -8,6 +8,7 @@
 
 #include <deque>
 #include <memory>
+#include <mutex>
 #include "common/container/unordered_map.h"
 
 #include "core/device_memory_manager.h"
@@ -72,6 +73,7 @@ public:
     const SyncpointManager& GetSyncpointManager() const;
 
     struct Host1xDeviceFileData {
+        std::mutex syncpts_mutex; ///< Channels are opened and destroyed on any server thread
         std::deque<u32> syncpts_accumulated{};
     };
 

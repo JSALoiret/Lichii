@@ -65,6 +65,11 @@ public:
     /// last full clear) is skipped: clearing it only made the host give every page real memory.
     void ClearBackingRegion(size_t physical_offset, size_t length, u32 fill_value);
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] bool PinHostRange(const void* host, size_t length);
+    void UnpinHostRange(const void* host, size_t length);
+#endif
+
     /// Memory written once and read again rarely: its pages leave the working set (backing and,
     /// when given, its view at virtual_offset), so the OS compresses or pages them out first when
     /// it needs RAM. The contents stay; using the pages brings them back.
@@ -219,6 +224,10 @@ private:
     static constexpr u8 GranuleUsed = 1 << 0;   ///< Handed out at least once
     static constexpr u8 GranuleDirty = 1 << 1;  ///< May hold non-zero data
     static constexpr u8 GranuleCommitted = 1 << 2; ///< Windows: section pages committed
+#if defined(LICHII_ENABLE_VTX_HLE) && defined(__linux__)
+    static constexpr u8 GranulePinned = 1 << 3;
+    static constexpr u8 GranulePunching = 1 << 4;
+#endif
     std::unique_ptr<std::atomic<u8>[]> granules;
     size_t num_granules{};
     // Windows requires it for kernels whom lack proper support for some functions!

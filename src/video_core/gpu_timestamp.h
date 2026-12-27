@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <thread>
+
 #include "common/common_types.h"
 #include "common/game_presets.h"
 #include "common/settings_enums.h"
@@ -18,6 +21,18 @@ namespace Tegra {
         return 16;
     default:
         return 1;
+    }
+}
+
+/// Maxwell's GPU ticks under a clock setting.
+[[nodiscard]] constexpr u64 ScaleGpuTicks(u64 ticks, Settings::GpuClock clock) {
+    switch (clock) {
+    case Settings::GpuClock::Boost:
+        return ticks / 256;
+    case Settings::GpuClock::Overclock:
+        return ticks / 512;
+    default:
+        return ticks;
     }
 }
 
@@ -85,15 +100,7 @@ template <typename Timing>
         }
         return present_ns + (now - present_ns) / AmpereClockDivisor(anchor.Clock());
     }
-    const u64 ticks = timing.GetGPUTicks();
-    switch (clock) {
-    case Settings::GpuClock::Boost:
-        return ticks / 256;
-    case Settings::GpuClock::Overclock:
-        return ticks / 512;
-    default:
-        return ticks;
-    }
+    return ScaleGpuTicks(timing.GetGPUTicks(), clock);
 }
 
 /// Nanoseconds that run slower by the clock divisor and never catch up with CPU time, so every span
@@ -102,5 +109,58 @@ template <typename Timing>
 [[nodiscard]] u64 ReadGpuDurationTimestamp(const Timing& timing, Settings::GpuClock clock) {
     return static_cast<u64>(timing.GetGlobalTimeNs().count()) / AmpereClockDivisor(clock);
 }
+
+/// Keeps scaled timestamps from stepping when GPU Clocks changes while a title runs: the time so
+/// far keeps its scale, and only the time after the change gets the new one. Nothing is added until
+/// the first change.
+class ContinuousGpuClock {
+public:
+    /// `now()` samples the unscaled time, `scale(time, clock)` is the timestamp it gives.
+    template <typename Now, typename Scale>
+    [[nodiscard]] u64 Read(Settings::GpuClock clock, Now&& now, Scale&& scale) {
+        while (true) {
+            u64 seen = state.load();
+            if ((seen & Changing) != 0) {
+                std::this_thread::yield();
+                continue;
+            }
+            const u64 latched = seen & ClockMask;
+            if (latched == static_cast<u64>(clock)) {
+                const u64 stamp = scale(now(), clock) + Offset(seen);
+                if (state.load() == seen) {
+                    return stamp;
+                }
+                continue;
+            }
+            if (!state.compare_exchange_strong(seen, seen | Changing)) {
+                continue;
+            }
+            u64 offset = 0;
+            if (latched != Unset) {
+                const u64 time = now();
+                offset = Offset(seen) + scale(time, static_cast<Settings::GpuClock>(latched)) -
+                         scale(time, clock);
+            }
+            state.store(offset << OffsetShift | static_cast<u64>(clock));
+        }
+    }
+
+    /// A new title starts from time zero again.
+    void Reset() {
+        state.store(Unset);
+    }
+
+private:
+    static constexpr u64 ClockMask = 3;
+    static constexpr u64 Unset = 3;
+    static constexpr u64 Changing = 4;
+    static constexpr u64 OffsetShift = 3;
+
+    [[nodiscard]] static constexpr u64 Offset(u64 bits) {
+        return static_cast<u64>(static_cast<s64>(bits) >> OffsetShift);
+    }
+
+    std::atomic<u64> state{Unset};
+};
 
 } // namespace Tegra
