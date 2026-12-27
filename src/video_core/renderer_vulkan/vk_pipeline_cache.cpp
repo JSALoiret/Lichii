@@ -907,7 +907,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     profile.support_cooperative_hmma_8x8x16 =
         !profile.support_cooperative_hmma && !profile.support_cooperative_hmma_16x16x16 &&
         !profile.support_cooperative_hmma_8x16x16 && !profile.support_cooperative_hmma_8x8x8 &&
-        device.IsCooperativeHmma8x8x16Supported() && TestCooperativeHmmaTiles(device, true);
+        device.IsCooperativeHmma8x8x16Supported() &&
+        Shader::Backend::SPIRV::CanRunK16Tiles(profile) && TestCooperativeHmmaTiles(device, true);
     // Ocarina's output network (145 HMMAs a thread): 47 ms a dispatch on an M4 Pro through
     // shuffles, 8 ms through shared memory.
     profile.software_hmma_through_shared_memory = device.IsMoltenVK() &&

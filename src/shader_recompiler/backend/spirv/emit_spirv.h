@@ -53,6 +53,11 @@ constexpr u32 COOPERATIVE_HMMA_TEST_LANE_WORDS = 10;
 /// lanes 32w to 32w + 31 of the buffer, in the layout above.
 [[nodiscard]] std::vector<u32> EmitCooperativeHmmaTileTest(u32 spirv_version, bool k16 = false);
 
+/// Whether shaders can run the guest's HMMA on 8x8x16 tiles: the tiles round through native fp16
+/// conversions, which keep subnormals only under DenormPreserve 16, and wait on subgroup barriers
+/// that every lane reaches after a closed If only with maximal reconvergence.
+[[nodiscard]] bool CanRunK16Tiles(const Profile& profile);
+
 /// Index the emulation writes for every corner of an unused or invalid primitive. The vertex
 /// shader clips it before rasterization.
 constexpr u32 MESH_EMULATION_UNUSED_VERTEX = ~0U;

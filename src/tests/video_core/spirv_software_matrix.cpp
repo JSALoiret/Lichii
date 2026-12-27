@@ -1227,6 +1227,64 @@ TEST_CASE("8x8x16 cooperative HMMA keeps the driver from folding its fp16 roundi
     }
 }
 
+TEST_CASE("8x8x16 cooperative HMMA zeroes the unused K half of A and B",
+          "[video_core][tensor][ampere]") {
+    // An infinite element of A must not meet stale scratch words: that would give NaN.
+    const auto code = Backend::SPIRV::EmitCooperativeHmmaTileTest(0x00010600U, true);
+    const auto integers = Instructions(code, 21); // OpTypeInt
+    REQUIRE(integers.size() == 1);
+    std::set<u32> zeros;
+    for (const auto& words : Instructions(code, 43)) { // OpConstant
+        if (words.size() == 3 && words[0] == integers[0][0] && words[2] == 0) {
+            zeros.insert(words[1]);
+        }
+    }
+    u32 zero_stores = 0;
+    for (const auto& words : Instructions(code, 62)) { // OpStore
+        zero_stores += zeros.contains(words[1]);
+    }
+    // A lane holds 2 words of each K half of A, and 1 of B's.
+    REQUIRE(zero_stores == 6);
+}
+
+TEST_CASE("8x8x16 cooperative HMMA self-test shader keeps fp16 subnormals",
+          "[video_core][tensor][ampere]") {
+    const auto code = Backend::SPIRV::EmitCooperativeHmmaTileTest(0x00010600U, true);
+    REQUIRE(HasCapability(code, 4464)); // DenormPreserve
+    u32 preserve_modes = 0;
+    for (const auto& words : Instructions(code, 16)) { // OpExecutionMode
+        preserve_modes += words.size() == 3 && words[1] == 4459 && words[2] == 16;
+    }
+    REQUIRE(preserve_modes == 1);
+}
+
+TEST_CASE("8x8x16 cooperative HMMA needs fp16 subnormals and maximal reconvergence",
+          "[video_core][tensor][ampere]") {
+    TensorMode mode{nullptr};
+    TensorProgram fixture{1, 16};
+    fixture.profile.support_cooperative_hmma_8x8x16 = true;
+    fixture.profile.support_float_controls = true;
+    fixture.profile.support_separate_denorm_behavior = true;
+    fixture.profile.support_fp16_denorm_preserve = true;
+    fixture.profile.support_maximal_reconvergence = true;
+    bool tiles = false;
+    SECTION("a host with both") {
+        tiles = true;
+    }
+    SECTION("no maximal reconvergence") {
+        fixture.profile.support_maximal_reconvergence = false;
+    }
+    SECTION("no fp16 denorm preserve") {
+        fixture.profile.support_fp16_denorm_preserve = false;
+    }
+    SECTION("a shader that flushes fp16 subnormals") {
+        fixture.program.info.uses_fp16_denorms_flush = true;
+    }
+    const auto code = fixture.Emit();
+    REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX) == tiles);
+    REQUIRE((fixture.program.shared_memory_size != 0) == tiles);
+}
+
 TEST_CASE("Captured Bananza matrix shaders lower without an environment override",
           "[video_core][tensor][ampere]") {
     TensorMode mode{nullptr};

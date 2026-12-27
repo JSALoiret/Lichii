@@ -139,6 +139,20 @@ Matrices MakeRoundingMatrices(u32 seed) {
     });
 }
 
+/// Normal halves A and B whose products are multiples of 2^-24, and subnormal C: every sum is exact
+/// and stays subnormal in half precision, so a conversion that flushes subnormals shows.
+Matrices MakeSubnormalMatrices() {
+    u32 state = 0x6c8e9cf5;
+    return MakeMatrices([&state](bool accumulator) {
+        state = state * 1664525U + 1013904223U;
+        const u32 bits = state >> 16;
+        return accumulator ? FloatToHalf(static_cast<float>(static_cast<s32>(bits % 1025) - 512) *
+                                         0x1p-24f)
+                           : FloatToHalf(static_cast<float>(static_cast<s32>(bits % 7) - 3) *
+                                         0x1p-12f);
+    });
+}
+
 /// Random halves between 1/8 and 4 in magnitude, with random signs.
 Matrices MakeRandomMatrices(u32 seed) {
     u32 state = seed;
@@ -431,9 +445,9 @@ bool RunTest(const Device& device) {
     return true;
 }
 
-// Warp 0 decides: integers that need rounding, compared bit for bit. The random warps after it
-// compare with the software helper's arithmetic, whose fp32 sums the matrix hardware may order
-// differently; they are logged.
+// Warp 0 decides: integers that need rounding, compared bit for bit. So does the last warp of the
+// 8x8x16 tiles, on subnormals. The random warps between them compare with the software helper's
+// arithmetic, whose fp32 sums the matrix hardware may order differently; they are logged.
 constexpr u32 RANDOM_TILE_WARPS = 63;
 
 bool RunTileTest(const Device& device, bool k16) {
@@ -444,10 +458,13 @@ bool RunTileTest(const Device& device, bool k16) {
     for (u32 warp = 0; warp < RANDOM_TILE_WARPS; ++warp) {
         warps.push_back(MakeRandomMatrices(0x2545f491 + warp * 0x6c8e9cf5));
     }
+    if (k16) {
+        warps.push_back(MakeSubnormalMatrices());
+    }
     const std::vector<u32> words = RunShader(device, code, WriteWarps(warps));
     const auto [rounding_wrong, rounding_lanes] = CountWrong(warps[0], WarpWords(words, 0));
     u32 random_wrong = 0;
-    for (size_t warp = 1; warp < warps.size(); ++warp) {
+    for (size_t warp = 1; warp <= RANDOM_TILE_WARPS; ++warp) {
         random_wrong += CountWrong(warps[warp], WarpWords(words, warp)).first;
     }
     const u32 random_results = RANDOM_TILE_WARPS * 16 * 8;
@@ -458,6 +475,17 @@ bool RunTileTest(const Device& device, bool k16) {
                     "stay in shader emulation",
                     shape, rounding_wrong, rounding_lanes, random_wrong, random_results);
         return false;
+    }
+    if (k16) {
+        const size_t last = warps.size() - 1;
+        const u32 subnormal_wrong = CountWrong(warps[last], WarpWords(words, last)).first;
+        if (subnormal_wrong != 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "{} cooperative matrices lose fp16 subnormals ({} of 128 results): guest "
+                        "tensor operations stay in shader emulation",
+                        shape, subnormal_wrong);
+            return false;
+        }
     }
     LOG_INFO(Render_Vulkan,
              "Guest tensor operations run on {} cooperative matrices ({} of {} results on "

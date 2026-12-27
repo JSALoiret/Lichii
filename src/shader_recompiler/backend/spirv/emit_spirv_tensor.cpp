@@ -454,8 +454,10 @@ struct TileScratch {
 // One HMMA.16816.F16 (or .1688 with zero upper halves) of a 32-lane warp on 8x8x16 matrices with
 // an fp32 accumulator (Intel Arc A). The guest rounds D to fp16 after each K=8 group, so each
 // 8-row half of D is two products of 8x16 A by a 16x8 B whose other K half is zero, with the
-// accumulator rounded to fp16 in shared memory between them. Scratch words: A row-major 16x16 at
-// 0, B column-major 16x8 at 128 (k 8-15 zero) and 192 (k 0-7 zero), C/D fp32 row-major 16x8 at 256.
+// accumulator rounded to fp16 in shared memory between them. A's other K half is zero too, so that
+// an infinite element never meets the padding. Scratch words: A row-major 16x16 at 0 (k 8-15 zero)
+// and 128 (k 0-7 zero), B column-major 16x8 at 256 (k 8-15 zero) and 320 (k 0-7 zero), C/D fp32
+// row-major 16x8 at 384.
 Id EmitCooperativeTileK16MulAdd(Sirit::Module& module, const CooperativeHmmaTypes& types,
                                 const TileScratch& scratch, Id a, Id b, Id c) {
     const Id u32ty = scratch.u32_type;
@@ -695,6 +697,12 @@ namespace {
 bool HasUniformMatrixCalls(const IR::Program& program);
 } // Anonymous namespace
 
+bool CanRunK16Tiles(const Profile& profile) {
+    return profile.support_float_controls && profile.support_separate_denorm_behavior &&
+           profile.support_fp16_denorm_preserve && !profile.has_broken_fp16_float_controls &&
+           profile.support_maximal_reconvergence;
+}
+
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program) {
     const bool k16_tiles = profile.support_cooperative_hmma_8x8x16;
     const bool tiles = profile.support_cooperative_hmma_8x8x8 || k16_tiles;
@@ -714,13 +722,9 @@ std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Pro
     if (!has_hmma || (tiles && !HasUniformMatrixCalls(program))) {
         return std::nullopt;
     }
-    // The 8x8x16 tiles round through native fp16 conversions, which keep fp16 subnormals only
-    // under DenormPreserve 16 (SetupDenormControl). Under FTZ 16, or where the entry point
-    // cannot request it on its own, keep the software helper, whose rounding keeps them.
-    if (k16_tiles &&
-        (program.info.uses_fp16_denorms_flush || !profile.support_float_controls ||
-         !profile.support_separate_denorm_behavior || profile.has_broken_fp16_float_controls ||
-         !profile.support_fp16_denorm_preserve)) {
+    // Under FTZ 16 the 8x8x16 tiles' fp16 conversions would flush subnormals: keep the software
+    // helper, whose rounding keeps them.
+    if (k16_tiles && (program.info.uses_fp16_denorms_flush || !CanRunK16Tiles(profile))) {
         return std::nullopt;
     }
     const u32 invocations = program.workgroup_size[0] * program.workgroup_size[1] *
@@ -1631,6 +1635,12 @@ std::vector<u32> EmitCooperativeHmmaTileTest(u32 spirv_version, bool k16) {
     }
     module.AddEntryPoint(spv::ExecutionModel::GLCompute, main, "main", interfaces);
     module.AddExecutionMode(main, spv::ExecutionMode::LocalSize, GUEST_WARP_LANES, 1U, 1U);
+    if (k16) {
+        // As the guest's shaders on these tiles do (SetupDenormControl).
+        module.AddExtension("SPV_KHR_float_controls");
+        module.AddCapability(spv::Capability::DenormPreserve);
+        module.AddExecutionMode(main, spv::ExecutionMode::DenormPreserve, 16U);
+    }
 
     std::vector<u32> code{module.Assemble()};
     PatchCooperativeHmma(code, types);
