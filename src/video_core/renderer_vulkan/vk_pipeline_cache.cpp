@@ -2757,9 +2757,10 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     std::unordered_set<u64> built_before;
     std::vector<u64> job_keys;
     std::vector<u64> job_hashes;
-    // Intel's Windows driver spent over 6 minutes on a program of Zelda's upscaler packs (Ocarina
-    // of Time: 63 programs, one per mode and size), and the game waits for the precache. They are
-    // left for their first dispatch, as before the packs were read.
+    // Zelda (Ocarina of Time) has 63 programs in upscaler packs, one per mode and size, and uses a
+    // few. Intel's Windows driver takes over 10 s for each of 46 of them (Arc A750), over 6 minutes
+    // in all, and the game waits for the precache. They are left for their first dispatch, as
+    // before the packs were read.
     size_t upscalers_left = 0;
     std::unordered_set<u64> upscalers;
     if (device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) {
