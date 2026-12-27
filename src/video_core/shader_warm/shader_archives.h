@@ -46,6 +46,8 @@ struct ShaderRecord {
     ProgramStage stage{};
     std::span<const u8> code;
     std::span<const u8> control;
+    /// From an NDSR upscaler pack: one program per mode and size, of which a game uses a few.
+    bool upscaler{};
 };
 
 /// The game's Zstandard dictionaries (Pack/ZsDic.pack.zs), by dictionary ID.

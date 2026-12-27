@@ -309,15 +309,19 @@ void WriteHeader(std::ofstream& out) {
 std::atomic<bool> warm_before_start{false};
 std::atomic<bool> skip_warm{false};
 
-/// Records `entries` for the finished precache file at `warm_file` (see WarmCountPath).
-void WriteWarmCount(const fs::path& warm_file, u64 entries) {
+/// Records `entries` for the finished precache file at `warm_file` (see WarmCountPath), and the
+/// programs from upscaler packs (see ReadWarmUpscalers).
+void WriteWarmCount(const fs::path& warm_file, u64 entries, const std::vector<u64>& upscalers) {
     std::error_code ec;
     const auto size = fs::file_size(warm_file, ec);
     if (ec) {
         return;
     }
     std::ofstream out(WarmCountPath(warm_file), std::ios::trunc);
-    out << entries << ' ' << size << ' ' << WarmBuilderVersion << '\n';
+    out << entries << ' ' << size << ' ' << WarmBuilderVersion << '\n' << std::hex;
+    for (const u64 hash : upscalers) {
+        out << hash << '\n';
+    }
 }
 
 } // Anonymous namespace
@@ -348,6 +352,23 @@ u64 ReadWarmCount(const fs::path& warm_file) {
     std::error_code ec;
     const auto actual = fs::file_size(warm_file, ec);
     return !ec && actual == size ? entries : 0;
+}
+
+std::unordered_set<u64> ReadWarmUpscalers(const fs::path& warm_file) {
+    std::error_code ec;
+    std::ifstream in(WarmCountPath(warm_file));
+    u64 entries{};
+    u64 size{};
+    u32 builder{};
+    if (!(in >> entries >> size >> builder) || fs::file_size(warm_file, ec) != size || ec) {
+        return {};
+    }
+    std::unordered_set<u64> hashes;
+    u64 hash{};
+    while (in >> std::hex >> hash) {
+        hashes.insert(hash);
+    }
+    return hashes;
 }
 
 u64 EmissionStamp() {
@@ -684,6 +705,8 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     size_t archive_errors = 0;
     size_t member_errors = 0;
     size_t seq = 0;
+    std::unordered_set<size_t> upscaler_jobs;
+    std::vector<u64> upscalers;
 
     const size_t threads =
         options.threads != 0 ? options.threads
@@ -693,7 +716,7 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     // Consumes finished conversions in submission order (first program wins on equal keys).
     size_t consumed = 0;
     const auto consume = [&](JobResult&& r) {
-        ++consumed;
+        const size_t job_seq = consumed++;
         if (!r.ok) {
             ++result.skipped;
             return;
@@ -704,6 +727,11 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             compute_out.write(reinterpret_cast<const char*>(r.bytes.data()),
                               static_cast<std::streamsize>(r.bytes.size()));
             ++result.compute_programs;
+            if (upscaler_jobs.contains(job_seq)) {
+                u64 unique_hash; // the key starts with it (ComputeEntry)
+                std::memcpy(&unique_hash, r.compute_key.data(), sizeof(unique_hash));
+                upscalers.push_back(unique_hash);
+            }
         }
     };
     const auto drain = [&] {
@@ -729,6 +757,9 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         Job job;
         job.control = *values;
         job.seq = seq++;
+        if (record.upscaler) {
+            upscaler_jobs.insert(job.seq);
+        }
         job.program.assign(record.code.begin(), record.code.end());
         converter->Push(std::move(job));
         while (converter->Pending() > MaxPendingJobs && !stop.stop_requested()) {
@@ -827,13 +858,14 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     if (ec) {
         return fail("Cannot replace " + Common::FS::PathToUTF8String(compute_path));
     }
-    WriteWarmCount(compute_path, result.compute_programs);
+    WriteWarmCount(compute_path, result.compute_programs, upscalers);
     report(StageWriting, 1, 1);
     result.ok = true;
     LOG_INFO(Render_Vulkan,
-             "Shader precache build for {:016x}: {} compute entries, {} programs skipped, {} "
+             "Shader precache build for {:016x}: {} compute entries ({} of upscaler packs), {} programs skipped, {} "
              "archive and {} member errors, {} pack frames ({} failed, {} too large), {:.1f} s",
-             title_id, result.compute_programs, result.skipped, archive_errors, member_errors,
+             title_id, result.compute_programs, upscalers.size(), result.skipped, archive_errors,
+             member_errors,
              frames.frames, frames.failed, frames.oversized,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
     return result;

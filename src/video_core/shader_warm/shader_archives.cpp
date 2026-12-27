@@ -853,9 +853,9 @@ struct Walker {
     const std::function<void(const std::string&)>& on_member_error;
 
     /// Passes every record to the caller's record callback.
-    void Emit(const std::vector<Record>& records) const {
+    void Emit(const std::vector<Record>& records, bool upscaler = false) const {
         for (const auto& record : records) {
-            on_record(ShaderRecord{record.stage, record.code, record.control});
+            on_record(ShaderRecord{record.stage, record.code, record.control, upscaler});
         }
     }
 
@@ -914,7 +914,7 @@ struct Walker {
         } else if (Is(data, 0, "BAHS")) {
             Emit(ParseBahs(data));
         } else if (Is(data, 0, "NDSR")) {
-            Emit(ParseNdsr(data));
+            Emit(ParseNdsr(data), true);
         } else {
             const auto lower = Lower(name);
             for (const std::string_view skip :

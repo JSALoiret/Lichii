@@ -38,6 +38,10 @@ std::filesystem::path WarmCountPath(const std::filesystem::path& warm_file);
 /// file of another size.
 u64 ReadWarmCount(const std::filesystem::path& warm_file);
 
+/// The unique hashes of the programs of `warm_file` that come from upscaler packs (NDSR), kept
+/// after the count. Empty when there are none or the count was written for a file of another size.
+std::unordered_set<u64> ReadWarmUpscalers(const std::filesystem::path& warm_file);
+
 /// What a marker records: the precache file's size and content hash, its entry count, the GPU
 /// driver version and device ID, the pipeline cache version and the variant: a hash of the build's
 /// SPIR-V emission sources (EmissionStamp) and of the settings that change the SPIR-V or pipeline

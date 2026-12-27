@@ -2756,6 +2756,18 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     // Built by a precache of the same file and driver that was skipped or stopped
     std::unordered_set<u64> built_before;
     std::vector<u64> job_keys;
+    std::vector<u64> job_hashes;
+    // Intel's Windows driver spent over 6 minutes on a program of Zelda's upscaler packs (Ocarina
+    // of Time: 63 programs, one per mode and size), and the game waits for the precache. They are
+    // left for their first dispatch, as before the packs were read.
+    size_t upscalers_left = 0;
+    std::unordered_set<u64> upscalers;
+    if (device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) {
+        const char* const value = std::getenv("LICHII_PRECACHE_UPSCALERS");
+        if (value == nullptr || std::string_view{value} != "1") {
+            upscalers = ShaderWarm::ReadWarmUpscalers(warm_file);
+        }
+    }
     // Entries whose exact key the title's cache already holds: the warm hits of earlier play
     size_t in_cache = 0;
     if (!std::filesystem::exists(warm_file, ec)) {
@@ -2808,12 +2820,17 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                     ++in_cache;
                     continue;
                 }
+                if (upscalers.contains(key.unique_hash)) {
+                    ++upscalers_left;
+                    continue;
+                }
                 // Two layouts of one key are two programs (old progress entries match neither)
                 const u64 progress_key{lookup.Hash()};
                 if (built_before.contains(progress_key)) {
                     continue;
                 }
                 job_keys.push_back(progress_key);
+                job_hashes.push_back(key.unique_hash);
                 const u64 cpu_bytes = TranslationBytes(env.MemorySize());
                 jobs.push_back({
                     .translate = [this, lookup, &no_layout,
@@ -2840,6 +2857,7 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
             LOG_WARNING(Render_Vulkan, "Shader precache: reading {} failed: {}", path, e.what());
             jobs.clear();
             job_keys.clear();
+            job_hashes.clear();
             file_entries = 0;
         }
     }
@@ -2852,7 +2870,20 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     const size_t num_threads = GetTotalPipelineWorkers();
     std::vector<u8> built(jobs.size());
     std::atomic<size_t> done{};
+    // When each program reached the driver, in ms since `begin` + 1; 0: not yet, or done
+    std::vector<std::atomic<u32>> in_driver(jobs.size());
+    const auto elapsed_ms = [begin] {
+        return static_cast<u32>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - begin)
+                                    .count());
+    };
     bool skipped = false;
+    if (upscalers_left != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Shader precache: {} upscaler programs left for their first dispatch on this "
+                 "driver",
+                 upscalers_left);
+    }
     LOG_INFO(Render_Vulkan,
              "Shader precache: {} of {} compute programs to build on {} threads ({} of the "
              "title's {} cached compute pipelines in the file, {} built by an earlier precache)",
@@ -2869,7 +2900,8 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                     .priority = VideoCommon::ShaderJobPriority::Background,
                     .cpu_bytes = jobs[index].cpu_bytes,
                     .driver_bytes = DriverCompileBytes,
-                    .cpu = [&built, &done, index, translate = std::move(jobs[index].translate)](
+                    .cpu = [&built, &done, &in_driver, &elapsed_ms, index,
+                            translate = std::move(jobs[index].translate)](
                                VideoCommon::ShaderJobContext& context) mutable
                     -> VideoCommon::ShaderDriverStage {
                         Common::UniqueFunction<bool> build;
@@ -2885,19 +2917,38 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                             done.fetch_add(1);
                             return {};
                         }
-                        return [&built, &done, index, build = std::move(build)]() mutable {
+                        return [&built, &done, &in_driver, &elapsed_ms, index,
+                                build = std::move(build)]() mutable {
+                            in_driver[index] = elapsed_ms() + 1;
                             try {
                                 built[index] = build();
                             } catch (const std::exception& e) {
                                 LOG_DEBUG(Render_Vulkan, "Shader precache: {}", e.what());
                             }
+                            in_driver[index] = 0;
                             done.fetch_add(1);
                         };
                     },
                 },
                 &batch);
         }
+        std::vector<u8> reported(jobs.size());
+        u32 next_check = 10'000;
         while (!batch.Idle()) {
+            // Name a program the driver is stuck on: the game waits for it
+            if (const u32 now = elapsed_ms(); now >= next_check) {
+                next_check = now + 1'000;
+                for (size_t index = 0; index < in_driver.size(); ++index) {
+                    const u32 since = in_driver[index];
+                    if (since != 0 && !reported[index] && now + 1 >= since + 10'000) {
+                        reported[index] = 1;
+                        LOG_WARNING(Render_Vulkan,
+                                    "Shader precache: the driver has been building compute "
+                                    "program {:016x} for over 10 s",
+                                    job_hashes[index]);
+                    }
+                }
+            }
             if (stop_loading.stop_requested() || ShaderWarm::TakeSkipWarm()) {
                 // The builds not started are dropped; the running ones end first.
                 shader_jobs->Cancel(batch);

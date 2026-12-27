@@ -375,6 +375,7 @@ TEST_CASE("ShaderPrecache: an NDSR pack gives the programs its entries point at"
             pack, "agl_ndsr.pck", nullptr,
             [&](const ShaderWarm::ShaderRecord& record) {
                 REQUIRE(record.control.size() == control_size);
+                CHECK(record.upscaler);
                 codes.emplace_back(record.code.begin(), record.code.end());
             },
             [](const std::string& error) { FAIL(error); });
@@ -790,8 +791,16 @@ TEST_CASE("ShaderPrecache: the entry count belongs to a file of one size", "[vid
     WriteBytes(ShaderWarm::WarmCountPath(warm), "345 10\n");
     REQUIRE(ShaderWarm::ReadWarmCount(warm) == 345);
 
+    REQUIRE(ShaderWarm::ReadWarmUpscalers(warm).empty());
+
+    WriteBytes(ShaderWarm::WarmCountPath(warm), "345 10 5\nc44cdcb93a40b1c4\n2f\n");
+    REQUIRE(ShaderWarm::ReadWarmCount(warm) == 345);
+    REQUIRE(ShaderWarm::ReadWarmUpscalers(warm) ==
+            std::unordered_set<u64>{0xc44cdcb93a40b1c4ULL, 0x2fULL});
+
     WriteBytes(warm, "01234567890");
     REQUIRE(ShaderWarm::ReadWarmCount(warm) == 0);
+    REQUIRE(ShaderWarm::ReadWarmUpscalers(warm).empty());
 }
 
 TEST_CASE("ShaderPrecache: a file from an older builder or another cache version is stale",
